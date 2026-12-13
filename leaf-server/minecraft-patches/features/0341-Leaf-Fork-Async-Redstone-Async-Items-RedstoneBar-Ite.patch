@@ -1,0 +1,1928 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NichtGeox <NichtGeox@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:53:31 +0100
+Subject: [PATCH] Leaf Fork Async Redstone Async Items RedstoneBar ItemBar
+
+
+diff --git a/alternate/current/wire/LevelHelper.java b/alternate/current/wire/LevelHelper.java
+index ff663d3089627e75221aa128aff4bf5cc459addb..51e00e95a76201f41f8762d17bd3ff5e1b483b67 100644
+--- a/alternate/current/wire/LevelHelper.java
++++ b/alternate/current/wire/LevelHelper.java
+@@ -14,6 +14,18 @@ import net.minecraft.world.level.chunk.LevelChunkSection;
+ class LevelHelper {
+ 
+     static int doRedstoneEvent(ServerLevel level, BlockPos pos, int prevPower, int newPower) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == level) {
++            if (org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.fastEventSkip
++                && BlockRedstoneEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                return newPower;
++            }
++            if (org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.deferPluginEvents) {
++                final BlockPos deferredPos = pos.immutable();
++                ctx.deferAction(() -> doRedstoneEvent(level, deferredPos, prevPower, newPower));
++                return newPower;
++            }
++        }
+         BlockRedstoneEvent event = new BlockRedstoneEvent(CraftBlock.at(level, pos), prevPower, newPower);
+         level.getCraftServer().getPluginManager().callEvent(event);
+ 
+@@ -27,6 +39,18 @@ class LevelHelper {
+      * omitted.
+      */
+     static boolean setWireState(ServerLevel level, BlockPos pos, BlockState state, boolean updateNeighborShapes) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        final boolean inRedstoneWorker = ctx != null && ctx.level() == level;
++        if (inRedstoneWorker && !ctx.canWriteBlock(pos)) {
++            final BlockPos deferredPos = pos.immutable();
++            org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor exec = org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.getExecutor();
++            if (exec != null) {
++                exec.recordBoundaryDefer();
++            }
++            ctx.deferAction(() -> setWireState(level, deferredPos, state, updateNeighborShapes));
++            return false;
++        }
++
+         int y = pos.getY();
+ 
+         if (y < level.getMinY() || y > level.getMaxY()) {
+@@ -37,7 +61,12 @@ class LevelHelper {
+         int z = pos.getZ();
+         int index = level.getSectionIndex(y);
+ 
+-        ChunkAccess chunk = level.getChunk(x >> 4, z >> 4, ChunkStatus.FULL, true);
++        ChunkAccess chunk = inRedstoneWorker
++            ? level.getChunkIfLoadedImmediately(x >> 4, z >> 4)
++            : level.getChunk(x >> 4, z >> 4, ChunkStatus.FULL, true);
++        if (chunk == null) {
++            return false;
++        }
+         LevelChunkSection section = chunk.getSections()[index];
+ 
+         if (section == null) {
+@@ -51,7 +80,11 @@ class LevelHelper {
+         }
+ 
+         // notify clients of the BlockState change
+-        level.getChunkSource().blockChanged(pos);
++        if (inRedstoneWorker) {
++            ctx.deferClientBlockChange(pos);
++        } else {
++            level.getChunkSource().blockChanged(pos);
++        }
+         // mark the chunk for saving
+         chunk.markUnsaved();
+ 
+diff --git a/net/minecraft/commands/Commands.java b/net/minecraft/commands/Commands.java
+index e74f118e6aacb8d4725eabea4e4794243355094a..2a3fe886edb61b0ce2c2371f852673a6cc1a7fc0 100644
+--- a/net/minecraft/commands/Commands.java
++++ b/net/minecraft/commands/Commands.java
+@@ -303,6 +303,8 @@ public class Commands {
+             org.purpurmc.purpur.command.PingCommand.register(this.dispatcher); // Purpur - Add ping command
+             org.purpurmc.purpur.command.UptimeCommand.register(this.dispatcher); // Purpur - Add uptime command
+             org.purpurmc.purpur.command.TPSBarCommand.register(this.dispatcher); // Purpur - Implement TPSBar
++            org.purpurmc.purpur.command.RedstoneBarCommand.register(this.dispatcher); // Leaf - Implement RedstoneBar
++            org.purpurmc.purpur.command.ItemBarCommand.register(this.dispatcher); // Leaf - Implement ItemBar
+             org.purpurmc.purpur.command.CompassCommand.register(this.dispatcher); // Purpur - Add compass command
+             org.purpurmc.purpur.command.RamBarCommand.register(this.dispatcher); // Purpur - Add rambar command
+             org.purpurmc.purpur.command.RamCommand.register(this.dispatcher); // Purpur - Add ram command
+diff --git a/net/minecraft/server/level/ServerLevel.java b/net/minecraft/server/level/ServerLevel.java
+index acaaf7d8648bc9d55721ee35bcea619e63a26005..b9f7f2793f6619bc5feea9a43cb372b24d0c5328 100644
+--- a/net/minecraft/server/level/ServerLevel.java
++++ b/net/minecraft/server/level/ServerLevel.java
+@@ -997,7 +997,7 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         if (!this.isDebug() && runsNormally) {
+             long l = this.getGameTime();
+             profilerFiller.push("blockTicks");
+-            this.blockTicks.tick(l, paperConfig().environment.maxBlockTicks, this::tickBlock); // Paper - configurable max block ticks
++            this.tickBlockTicksWithAsyncRedstone(l); // Leaf - Async Redstone
+             profilerFiller.popPush("fluidTicks");
+             this.fluidTicks.tick(l, paperConfig().environment.maxFluidTicks, this::tickFluid); // Paper - configurable max fluid ticks
+             profilerFiller.pop();
+@@ -1037,9 +1037,14 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+             io.papermc.paper.entity.activation.ActivationRange.activateEntities(this); // Paper - EAR
+             boolean didDespawn = tickRateManager.runsNormally() && despawnMap.tick(this, this.entityTickList); // Leaf - optimize despawn
+             this.globalTemptationLookup.tick(this); // Paper - optimise temptation lookups - reset global cache prior to next entity tick // Leaf - Paper PR: Optimise temptation lookups changes
++            final long itemAsyncGameTime = this.getGameTime();
++            org.dreeam.leaf.async.item.AsyncItemEngine.tickItemsParallel(this, this.entityTickList, itemAsyncGameTime); // Leaf - Async Items
+             this.entityTickList
+                 .forEach(
+                     entity -> {
++                        if (entity instanceof net.minecraft.world.entity.item.ItemEntity itemEntity && itemEntity.leaf$lastAsyncTickGameTime == itemAsyncGameTime) {
++                            return; // Already ticked in parallel AsyncItemEngine phase
++                        }
+                         entity.activatedPriorityReset = false; // Pufferfish - DAB
+                         if (!entity.isRemoved()) {
+                             if (!tickRateManager.isEntityFrozen(entity)) {
+@@ -1059,7 +1064,16 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+                                     profilerFiller.push("tick");
+                                     // Gale start - Airplane - remove lambda from ticking guard - copied from guardEntityTick
+                                     try {
++                                        final boolean trackSeqItem = entity instanceof net.minecraft.world.entity.item.ItemEntity;
++                                        final long seqItemStart = trackSeqItem ? System.nanoTime() : 0L;
+                                         this.tickNonPassenger(entity); // Gale - Airplane - remove lambda from ticking guard - changed
++                                        if (trackSeqItem) {
++                                            org.dreeam.leaf.async.item.AsyncItemExecutor.addSequentialItemTime(
++                                                org.dreeam.leaf.config.modules.async.AsyncItemConfig.getExecutor(),
++                                                net.minecraft.server.MinecraftServer.currentTick,
++                                                System.nanoTime() - seqItemStart
++                                            );
++                                        }
+                                     } catch (Throwable var6) {
+                                         // Paper start - Prevent block entity and entity crashes
+                                         final String msg = String.format("Entity threw exception at %s:%s,%s,%s", entity.level().getWorld().getName(), entity.getX(), entity.getY(), entity.getZ());
+@@ -1625,6 +1639,198 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     }
+ 
++    private void tickBlockTicksWithAsyncRedstone(long gameTime) {
++        org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor executor = org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.getExecutor();
++        if (!org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled || executor == null) {
++            long start = System.nanoTime();
++            this.blockTicks.tick(gameTime, paperConfig().environment.maxBlockTicks, this::tickBlock);
++            org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor.recordSequentialFallbackSample(System.nanoTime() - start);
++            return;
++        }
++
++        ProfilerFiller profilerFiller = Profiler.get();
++        java.util.Queue<net.minecraft.world.ticks.ScheduledTick<Block>> toRun =
++            this.blockTicks.collectTicksForExternalRun(gameTime, paperConfig().environment.maxBlockTicks, profilerFiller);
++
++        if (toRun.isEmpty()) {
++            executor.recordSequentialTick(0, 0L);
++            this.blockTicks.cleanupAfterExternalRun(profilerFiller);
++            return;
++        }
++
++        final int totalCollected = toRun.size();
++        if (totalCollected < org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.minUpdatesForParallel) {
++            long rsStart = System.nanoTime();
++            while (!toRun.isEmpty()) {
++                net.minecraft.world.ticks.ScheduledTick<Block> tick = toRun.poll();
++                this.blockTicks.markAlreadyRunFromExternal(tick);
++                this.blockTicks.removeFromToRunSet(tick);
++                this.tickBlock(tick.pos(), tick.type());
++            }
++            executor.recordSequentialTick(totalCollected, System.nanoTime() - rsStart);
++            this.blockTicks.cleanupAfterExternalRun(profilerFiller);
++            return;
++        }
++
++        List<net.minecraft.world.ticks.ScheduledTick<Block>> redstoneTicks = new ArrayList<>();
++        List<net.minecraft.world.ticks.ScheduledTick<Block>> remainingTicks = new ArrayList<>();
++        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<List<net.minecraft.world.ticks.ScheduledTick<Block>>> ticksByChunk =
++            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>();
++
++        while (!toRun.isEmpty()) {
++            net.minecraft.world.ticks.ScheduledTick<Block> tick = toRun.poll();
++            this.blockTicks.markAlreadyRunFromExternal(tick);
++            if (org.dreeam.leaf.async.redstone.RedstoneBlockClassifier.isParallelSafeRedstoneBlock(tick.type())) {
++                redstoneTicks.add(tick);
++                long chunkKey = ChunkPos.asLong(tick.pos());
++                ticksByChunk.computeIfAbsent(chunkKey, k -> new ArrayList<>(4)).add(tick);
++            } else {
++                remainingTicks.add(tick);
++            }
++        }
++
++        if (redstoneTicks.size() < org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.minUpdatesForParallel || ticksByChunk.isEmpty()) {
++            long rsStart = System.nanoTime();
++            for (int i = 0, len = redstoneTicks.size(); i < len; i++) {
++                net.minecraft.world.ticks.ScheduledTick<Block> tick = redstoneTicks.get(i);
++                this.blockTicks.removeFromToRunSet(tick);
++                this.tickBlock(tick.pos(), tick.type());
++            }
++            long rsElapsed = System.nanoTime() - rsStart;
++            executor.recordSequentialTick(redstoneTicks.size() + remainingTicks.size(), rsElapsed);
++            for (int i = 0, len = remainingTicks.size(); i < len; i++) {
++                net.minecraft.world.ticks.ScheduledTick<Block> tick = remainingTicks.get(i);
++                this.blockTicks.removeFromToRunSet(tick);
++                this.tickBlock(tick.pos(), tick.type());
++            }
++            this.blockTicks.cleanupAfterExternalRun(profilerFiller);
++            return;
++        }
++
++        List<org.dreeam.leaf.async.redstone.RedstoneIslandPartitioner.ChunkWork> works = new ArrayList<>(ticksByChunk.size());
++        var it = ticksByChunk.long2ObjectEntrySet().fastIterator();
++        while (it.hasNext()) {
++            var entry = it.next();
++            long chunkKey = entry.getLongKey();
++            works.add(new org.dreeam.leaf.async.redstone.RedstoneIslandPartitioner.ChunkWork(
++                chunkKey,
++                ChunkPos.getX(chunkKey),
++                ChunkPos.getZ(chunkKey),
++                entry.getValue().size()
++            ));
++        }
++
++        org.dreeam.leaf.async.redstone.RedstoneIslandPartitioner partitioner =
++            new org.dreeam.leaf.async.redstone.RedstoneIslandPartitioner(org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.writeHaloChunks);
++        List<org.dreeam.leaf.async.redstone.RedstoneIsland> islands = partitioner.partition(
++            works,
++            chunkKey -> this.getChunkIfLoadedImmediately(ChunkPos.getX(chunkKey), ChunkPos.getZ(chunkKey)) != null
++        );
++
++        it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<org.dreeam.leaf.async.redstone.RedstoneIsland> chunkOwner =
++            new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<>(Math.max(16, islands.size() * 9));
++        it.unimi.dsi.fastutil.longs.LongOpenHashSet guardedChunks =
++            new it.unimi.dsi.fastutil.longs.LongOpenHashSet(Math.max(16, islands.size() * 25));
++        for (int i = 0, len = islands.size(); i < len; i++) {
++            org.dreeam.leaf.async.redstone.RedstoneIsland island = islands.get(i);
++            var chunkIt = island.ownedChunks().iterator();
++            while (chunkIt.hasNext()) {
++                long ownedKey = chunkIt.nextLong();
++                chunkOwner.put(ownedKey, island);
++                int ox = ChunkPos.getX(ownedKey);
++                int oz = ChunkPos.getZ(ownedKey);
++                for (int dx = -1; dx <= 1; dx++) {
++                    for (int dz = -1; dz <= 1; dz++) {
++                        guardedChunks.add(ChunkPos.asLong(ox + dx, oz + dz));
++                    }
++                }
++            }
++        }
++
++        List<net.minecraft.world.ticks.ScheduledTick<Block>> concurrentRemainingTicks = new ArrayList<>();
++        List<net.minecraft.world.ticks.ScheduledTick<Block>> postBarrierRemainingTicks = new ArrayList<>();
++        for (int i = 0, len = remainingTicks.size(); i < len; i++) {
++            net.minecraft.world.ticks.ScheduledTick<Block> tick = remainingTicks.get(i);
++            if (!guardedChunks.contains(ChunkPos.asLong(tick.pos()))) {
++                concurrentRemainingTicks.add(tick);
++            } else {
++                postBarrierRemainingTicks.add(tick);
++            }
++        }
++
++        if (islands.isEmpty() || (islands.size() == 1 && concurrentRemainingTicks.isEmpty())) {
++            long rsStart = System.nanoTime();
++            for (int i = 0, len = redstoneTicks.size(); i < len; i++) {
++                net.minecraft.world.ticks.ScheduledTick<Block> tick = redstoneTicks.get(i);
++                this.blockTicks.removeFromToRunSet(tick);
++                this.tickBlock(tick.pos(), tick.type());
++            }
++            long rsElapsed = System.nanoTime() - rsStart;
++            executor.recordSequentialTick(redstoneTicks.size() + remainingTicks.size(), rsElapsed);
++            for (int i = 0, len = remainingTicks.size(); i < len; i++) {
++                net.minecraft.world.ticks.ScheduledTick<Block> tick = remainingTicks.get(i);
++                this.blockTicks.removeFromToRunSet(tick);
++                this.tickBlock(tick.pos(), tick.type());
++            }
++            this.blockTicks.cleanupAfterExternalRun(profilerFiller);
++            return;
++        }
++
++        for (int i = 0, len = redstoneTicks.size(); i < len; i++) {
++            net.minecraft.world.ticks.ScheduledTick<Block> tick = redstoneTicks.get(i);
++            org.dreeam.leaf.async.redstone.RedstoneIsland owner = chunkOwner.get(ChunkPos.asLong(tick.pos()));
++            if (owner != null) {
++                owner.addTick(tick);
++            } else {
++                postBarrierRemainingTicks.add(tick);
++            }
++        }
++
++        Runnable mainConcurrentWork = concurrentRemainingTicks.isEmpty() ? null : () -> {
++            for (int i = 0, len = concurrentRemainingTicks.size(); i < len; i++) {
++                net.minecraft.world.ticks.ScheduledTick<Block> tick = concurrentRemainingTicks.get(i);
++                this.blockTicks.removeFromToRunSet(tick);
++                this.tickBlock(tick.pos(), tick.type());
++            }
++        };
++
++        executor.runParallelIslands(
++            this,
++            islands,
++            (island, ctx) -> {
++                List<net.minecraft.world.ticks.ScheduledTick<Block>> ticks = island.ticks();
++                for (int i = 0, len = ticks.size(); i < len; i++) {
++                    net.minecraft.world.ticks.ScheduledTick<Block> tick = ticks.get(i);
++                    ctx.markTickRun(tick);
++                    this.tickBlockParallelWorker(tick.pos(), tick.type(), ctx.random());
++                }
++            },
++            mainConcurrentWork,
++            failedIsland -> {
++                List<net.minecraft.world.ticks.ScheduledTick<Block>> ticks = failedIsland.ticks();
++                for (int i = 0, len = ticks.size(); i < len; i++) {
++                    net.minecraft.world.ticks.ScheduledTick<Block> tick = ticks.get(i);
++                    this.blockTicks.removeFromToRunSet(tick);
++                    this.tickBlock(tick.pos(), tick.type());
++                }
++            }
++        );
++
++        for (int i = 0, len = postBarrierRemainingTicks.size(); i < len; i++) {
++            net.minecraft.world.ticks.ScheduledTick<Block> tick = postBarrierRemainingTicks.get(i);
++            this.blockTicks.removeFromToRunSet(tick);
++            this.tickBlock(tick.pos(), tick.type());
++        }
++        this.blockTicks.cleanupAfterExternalRun(profilerFiller);
++    }
++
++    private void tickBlockParallelWorker(BlockPos pos, Block block, RandomSource random) {
++        BlockState blockState = this.getBlockState(pos);
++        if (blockState.is(block)) {
++            blockState.tick(this, pos, random);
++        }
++    }
++
+     private void tickBlock(BlockPos pos, Block block) {
+         BlockState blockState = this.getBlockState(pos);
+         if (blockState.is(block)) {
+@@ -2049,6 +2255,11 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     public void playSeededSound(
+         @Nullable Entity entity, double x, double y, double z, Holder<SoundEvent> sound, SoundSource source, float volume, float pitch, long seed
+     ) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            ctx.deferAction(() -> this.playSeededSound(entity, x, y, z, sound, source, volume, pitch, seed));
++            return;
++        }
+         this.server
+             .getPlayerList()
+             .broadcast(
+@@ -2105,6 +2316,12 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @Override
+     public void levelEvent(@Nullable Entity entity, int type, BlockPos pos, int data) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            final BlockPos deferredPos = pos.immutable();
++            ctx.deferAction(() -> this.levelEvent(entity, type, deferredPos, data));
++            return;
++        }
+         this.server
+             .getPlayerList()
+             .broadcast(
+@@ -2124,6 +2341,11 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @Override
+     public void gameEvent(Holder<GameEvent> gameEvent, Vec3 pos, GameEvent.Context context) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            ctx.deferAction(() -> this.gameEvent(gameEvent, pos, context));
++            return;
++        }
+         // Paper start - Prevent GameEvents being fired from unloaded chunks
+         if (this.getChunkIfLoadedImmediately((Mth.floor(pos.x) >> 4), (Mth.floor(pos.z) >> 4)) == null) {
+             return;
+@@ -2134,12 +2356,26 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @Override
+     public void sendBlockUpdated(BlockPos pos, BlockState oldState, BlockState newState, int flags) {
++        final boolean constantCollision = oldState.getBlock() == newState.getBlock()
++            && org.dreeam.leaf.async.redstone.RedstoneBlockClassifier.hasConstantCollisionShape(oldState.getBlock());
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            if (constantCollision) {
++                ctx.deferClientBlockChange(pos);
++            } else {
++                ctx.deferBlockUpdate(pos, oldState, newState, flags);
++            }
++            return;
++        }
+         if (this.isUpdatingNavigations) {
+             String string = "recursive call to sendBlockUpdated";
+             Util.logAndPauseIfInIde("recursive call to sendBlockUpdated", new IllegalStateException("recursive call to sendBlockUpdated"));
+         }
+ 
+         this.getChunkSource().blockChanged(pos);
++        if (constantCollision) {
++            return;
++        }
+         this.pathTypesByPosCache.invalidate(pos);
+         if (this.paperConfig().misc.updatePathfindingOnBlockUpdate) { // Paper - option to disable pathfinding updates
+         VoxelShape collisionShape = oldState.getCollisionShape(this, pos);
+@@ -2191,22 +2427,22 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     @Override
+     public void updateNeighborsAt(BlockPos pos, Block block, @Nullable Orientation orientation) {
+         if (captureBlockStates) { return; } // Paper - Cancel all physics during placement
+-        this.neighborUpdater.updateNeighborsAtExceptFromFacing(pos, block, null, orientation);
++        this.getActiveNeighborUpdater().updateNeighborsAtExceptFromFacing(pos, block, null, orientation);
+     }
+ 
+     @Override
+     public void updateNeighborsAtExceptFromFacing(BlockPos pos, Block block, Direction facing, @Nullable Orientation orientation) {
+-        this.neighborUpdater.updateNeighborsAtExceptFromFacing(pos, block, facing, orientation);
++        this.getActiveNeighborUpdater().updateNeighborsAtExceptFromFacing(pos, block, facing, orientation);
+     }
+ 
+     @Override
+     public void neighborChanged(BlockPos pos, Block block, @Nullable Orientation orientation) {
+-        this.neighborUpdater.neighborChanged(pos, block, orientation);
++        this.getActiveNeighborUpdater().neighborChanged(pos, block, orientation);
+     }
+ 
+     @Override
+     public void neighborChanged(BlockState state, BlockPos pos, Block block, @Nullable Orientation orientation, boolean movedByPiston) {
+-        this.neighborUpdater.neighborChanged(state, pos, block, orientation, movedByPiston);
++        this.getActiveNeighborUpdater().neighborChanged(state, pos, block, orientation, movedByPiston);
+     }
+ 
+     @Override
+@@ -2315,6 +2551,11 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+ 
+     @Override
+     public void blockEvent(BlockPos pos, Block block, int eventId, int eventParam) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            ctx.deferBlockEvent(new BlockEventData(pos.immutable(), block, eventId, eventParam));
++            return;
++        }
+         this.blockEvents.add(new BlockEventData(pos, block, eventId, eventParam));
+     }
+ 
+@@ -2416,6 +2657,11 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+         double zDist,
+         double speed
+     ) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            ctx.deferAction(() -> this.sendParticlesSource(receivers, sender, options, overrideLimiter, alwaysShow, x, y, z, count, xDist, yDist, zDist, speed));
++            return 0;
++        }
+         // Paper end - visibility api support
+         ClientboundLevelParticlesPacket clientboundLevelParticlesPacket = new ClientboundLevelParticlesPacket(
+             options, overrideLimiter, alwaysShow, x, y, z, (float)xDist, (float)yDist, (float)zDist, (float)speed, count
+@@ -3094,6 +3340,10 @@ public class ServerLevel extends Level implements ServerEntityGetter, WorldGenLe
+     // Paper start - optimize redstone (Alternate Current)
+     @Override
+     public alternate.current.wire.WireHandler getWireHandler() {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            return ctx.getWireHandler(this);
++        }
+         return wireHandler;
+     }
+     // Paper end - optimize redstone (Alternate Current)
+diff --git a/net/minecraft/server/level/ServerPlayer.java b/net/minecraft/server/level/ServerPlayer.java
+index 67c13021344c93049f218b9dd5a0fccba09be75d..fadd388bf4a0f28929c2ebea4e1f1717eceeaa8b 100644
+--- a/net/minecraft/server/level/ServerPlayer.java
++++ b/net/minecraft/server/level/ServerPlayer.java
+@@ -436,6 +436,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     public com.destroystokyo.paper.event.entity.@Nullable PlayerNaturallySpawnCreaturesEvent playerNaturallySpawnedEvent; // Paper - PlayerNaturallySpawnCreaturesEvent
+     public org.bukkit.event.player.PlayerQuitEvent.@Nullable QuitReason quitReason = null; // Paper - Add API for quit reason; there are a lot of changes to do if we change all methods leading to the event
+     private boolean tpsBar = false; // Purpur - Implement TPSBar
++    private boolean redstoneBar = false; // Leaf - Implement RedstoneBar
++    private boolean itemBar = false; // Leaf - Implement ItemBar
+     private boolean compassBar = false; // Purpur - Add compass command
+     private boolean ramBar = false; // Purpur - Implement rambar commands
+     public boolean smoothWorldTeleport; // Slice
+@@ -515,6 +517,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         this.spawnExtraParticlesOnFall = input.getBooleanOr("spawn_extra_particles_on_fall", false);
+         this.raidOmenPosition = input.read("raid_omen_position", BlockPos.CODEC).orElse(null);
+         this.tpsBar = input.getBooleanOr("Purpur.TPSBar", false); // Purpur - Implement TPSBar
++        this.redstoneBar = input.getBooleanOr("Leaf.RedstoneBar", false); // Leaf - Implement RedstoneBar
++        this.itemBar = input.getBooleanOr("Leaf.ItemBar", false); // Leaf - Implement ItemBar
+         this.compassBar = input.getBooleanOr("Purpur.CompassBar", false); // Purpur - Add compass command
+         this.ramBar = input.getBooleanOr("Purpur.RamBar", false); // Purpur - Implement rambar command
+         // Paper start - Expand PlayerGameModeChangeEvent
+@@ -559,6 +563,8 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+         }
+         this.getBukkitEntity().setExtraData(output); // CraftBukkit
+         output.putBoolean("Purpur.TPSBar", this.tpsBar); // Purpur - Implement TPSBar
++        output.putBoolean("Leaf.RedstoneBar", this.redstoneBar); // Leaf - Implement RedstoneBar
++        output.putBoolean("Leaf.ItemBar", this.itemBar); // Leaf - Implement ItemBar
+         output.putBoolean("Purpur.CompassBar", this.compassBar); // Purpur - Add compass command
+         output.putBoolean("Purpur.RamBar", this.ramBar); // Purpur - Add rambar command
+     }
+@@ -3377,6 +3383,26 @@ public class ServerPlayer extends Player implements ca.spottedleaf.moonrise.patc
+     }
+     // Purpur end - Implement TPSBar
+ 
++    // Leaf start - Implement RedstoneBar
++    public boolean redstoneBar() {
++        return this.redstoneBar;
++    }
++
++    public void redstoneBar(boolean redstoneBar) {
++        this.redstoneBar = redstoneBar;
++    }
++    // Leaf end - Implement RedstoneBar
++
++    // Leaf start - Implement ItemBar
++    public boolean itemBar() {
++        return this.itemBar;
++    }
++
++    public void itemBar(boolean itemBar) {
++        this.itemBar = itemBar;
++    }
++    // Leaf end - Implement ItemBar
++
+     // Purpur start - Add compass command
+     public boolean compassBar() {
+         return this.compassBar;
+diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
+index 621006ced1b053c44ecc2187e03635bc188c58c3..fee2296098937c1f37f03b1f7e2323a385ccf10b 100644
+--- a/net/minecraft/world/entity/Entity.java
++++ b/net/minecraft/world/entity/Entity.java
+@@ -1027,6 +1027,16 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
+         this.lastKnownPosition = this.position();
+     }
+ 
++    protected void leaf$beginAsyncBaseTick() {
++        this.computeSpeed();
++        this.inBlockState = null;
++        if (this.boardingCooldown > 0) {
++            this.boardingCooldown--;
++        }
++        this.wasInPowderSnow = this.isInPowderSnow;
++        this.isInPowderSnow = false;
++    }
++
+     public void setSharedFlagOnFire(boolean isOnFire) {
+         this.setSharedFlag(FLAG_ONFIRE, this.visualFire.toBooleanOrElse(isOnFire)); // Paper - improve visual fire API
+     }
+diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
+index 66120153a2f722f6e698ffda09e320e5f82d1dfc..1f8f9569de88bf029751d879436c41fa729b8c70 100644
+--- a/net/minecraft/world/entity/item/ItemEntity.java
++++ b/net/minecraft/world/entity/item/ItemEntity.java
+@@ -60,6 +60,7 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
+     public boolean immuneToFire = false;
+     public boolean immuneToLightning = false;
+     // Purpur end - Item entity immunities
++    public long leaf$lastAsyncTickGameTime = Long.MIN_VALUE; // Leaf - Async Items
+ 
+     public ItemEntity(EntityType<? extends ItemEntity> type, Level level) {
+         super(type, level);
+@@ -274,11 +275,133 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
+         }
+     }
+ 
+-    private boolean isMergable() {
++    public boolean isMergable() {
+         ItemStack item = this.getItem();
+         return this.isAlive() && this.pickupDelay != 32767 && this.age != -32768 && this.age < this.despawnRate && item.getCount() < item.getMaxStackSize(); // Paper - Alternative item-despawn-rate
+     }
+ 
++    public int despawnRate() {
++        return this.despawnRate;
++    }
++
++    public boolean leaf$isFirstTick() {
++        return this.firstTick;
++    }
++
++    public boolean leaf$isAsyncEligible(boolean isActive) {
++        return isActive
++            && !this.firstTick
++            && !this.isPassenger()
++            && !this.getItem().isEmpty()
++            && this.getRemainingFireTicks() <= 0
++            && !this.isInLava()
++            && this.portalProcess == null
++            && this.maxUpStep() <= 0.0F;
++    }
++
++    public void mergeWithTarget(ItemEntity other) {
++        this.tryToMerge(other);
++    }
++
++    public void leaf$applyAsyncPhysicsCommit(
++        boolean didMove,
++        double nx,
++        double ny,
++        double nz,
++        double preFxVx,
++        double preFxVy,
++        double preFxVz,
++        float friction,
++        double postPushX,
++        double postPushY,
++        double postPushZ,
++        boolean onGround,
++        boolean horizCol,
++        boolean vertCol,
++        boolean vertColBelow,
++        boolean inWater,
++        double waterHeight,
++        boolean playSplash,
++        boolean needsFluidSync,
++        boolean needsBlockEffects,
++        boolean despawn,
++        double origDx,
++        double origDy,
++        double origDz
++    ) {
++        this.leaf$beginAsyncBaseTick();
++        if (this.pickupDelay > 0 && this.pickupDelay != 32767) {
++            this.pickupDelay--;
++        }
++
++        this.xo = this.getX();
++        this.yo = this.getY();
++        this.zo = this.getZ();
++
++        this.setDeltaMovement(preFxVx, preFxVy, preFxVz);
++
++        Vec3 oldPos = this.position();
++        Vec3 newPos = didMove ? new Vec3(nx, ny, nz) : oldPos;
++        if (didMove) {
++            this.setPos(nx, ny, nz);
++            this.horizontalCollision = horizCol;
++            this.verticalCollision = vertCol;
++            this.verticalCollisionBelow = vertColBelow;
++            this.setOnGroundWithMovement(onGround, horizCol, new Vec3(nx - this.xo, ny - this.yo, nz - this.zo));
++        }
++
++        if (needsBlockEffects) {
++            this.applyEffectsFromBlocks(oldPos, newPos);
++        }
++
++        Vec3 afterEffects = this.getDeltaMovement();
++        Vec3 finalVel = org.dreeam.leaf.async.item.AsyncItemEngine.finalizeVelocityAfterEffects(
++            afterEffects.x,
++            afterEffects.y,
++            afterEffects.z,
++            didMove,
++            onGround,
++            friction,
++            postPushX,
++            postPushY,
++            postPushZ
++        );
++        this.setDeltaMovement(finalVel);
++
++        this.fluidHeight.clear();
++        if (inWater) {
++            this.fluidHeight.put(FluidTags.WATER, waterHeight);
++            this.resetFallDistance();
++            if (playSplash) {
++                this.doWaterSplashEffect();
++            }
++            this.wasTouchingWater = true;
++        } else {
++            this.wasTouchingWater = false;
++        }
++
++        if (this.age != -32768) {
++            this.age++;
++        }
++        double deltaSq = (finalVel.x - origDx) * (finalVel.x - origDx)
++            + (finalVel.y - origDy) * (finalVel.y - origDy)
++            + (finalVel.z - origDz) * (finalVel.z - origDz);
++        if (needsFluidSync || deltaSq > 0.01D) {
++            this.needsSync = true;
++        }
++
++        if (despawn && !this.level().isClientSide() && this.age >= this.despawnRate) {
++            if (!org.dreeam.leaf.config.modules.async.AsyncItemConfig.fastEventSkip
++                || org.bukkit.event.entity.ItemDespawnEvent.getHandlerList().getRegisteredListeners().length > 0) {
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callItemDespawnEvent(this).isCancelled()) {
++                    this.age = 0;
++                    return;
++                }
++            }
++            this.discard(org.bukkit.event.entity.EntityRemoveEvent.Cause.DESPAWN);
++        }
++    }
++
+     private void tryToMerge(ItemEntity itemEntity) {
+         ItemStack item = this.getItem();
+         ItemStack item1 = itemEntity.getItem();
+@@ -315,8 +438,11 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
+ 
+     private static void merge(ItemEntity destinationEntity, ItemStack destinationStack, ItemEntity originEntity, ItemStack originStack) {
+         // CraftBukkit start
+-        if (!org.bukkit.craftbukkit.event.CraftEventFactory.callItemMergeEvent(originEntity, destinationEntity)) {
+-            return;
++        if (!org.dreeam.leaf.config.modules.async.AsyncItemConfig.fastEventSkip
++            || org.bukkit.event.entity.ItemMergeEvent.getHandlerList().getRegisteredListeners().length > 0) {
++            if (!org.bukkit.craftbukkit.event.CraftEventFactory.callItemMergeEvent(originEntity, destinationEntity)) {
++                return;
++            }
+         }
+         // CraftBukkit end
+         merge(destinationEntity, destinationStack, originStack);
+diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
+index d6e615b7639cfc2b6b6552d6963f8bb8c8c9fa65..2d8812371d7471b1ae8b3418daf2cc0a13214bab 100644
+--- a/net/minecraft/world/level/Level.java
++++ b/net/minecraft/world/level/Level.java
+@@ -926,7 +926,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         this.damageSources = new DamageSources(registryAccess);
+         this.entityLookup = new ca.spottedleaf.moonrise.patches.chunk_system.level.entity.dfl.DefaultEntityLookup(this); // Paper - rewrite chunk system
+         this.chunkPacketBlockController = this.paperConfig().anticheat.antiXray.enabled ? new io.papermc.paper.antixray.ChunkPacketBlockControllerAntiXray(this, executor) : io.papermc.paper.antixray.ChunkPacketBlockController.NO_OPERATION_INSTANCE; // Paper - Anti-Xray
+-        this.turbo = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? new io.papermc.paper.redstone.RedstoneWireTurbo((net.minecraft.world.level.block.RedStoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE) : null;
++        this.turbo = (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) ? new io.papermc.paper.redstone.RedstoneWireTurbo((net.minecraft.world.level.block.RedStoneWireBlock) net.minecraft.world.level.block.Blocks.REDSTONE_WIRE) : null;
+     }
+ 
+     // Paper start - Cancel hit for vanished players
+@@ -1117,7 +1117,18 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public boolean setBlock(BlockPos pos, BlockState state, @Block.UpdateFlags int flags, int recursionLeft) {
+-        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, pos, "Updating block asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        final org.dreeam.leaf.async.redstone.RedstoneThreadContext redstoneCtx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        final boolean inRedstoneWorker = redstoneCtx != null && redstoneCtx.level() == this;
++        if (inRedstoneWorker && !redstoneCtx.canWriteBlock(pos)) {
++            final BlockPos deferredPos = pos.immutable();
++            org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor exec = org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.getExecutor();
++            if (exec != null) {
++                exec.recordBoundaryDefer();
++            }
++            redstoneCtx.deferAction(() -> this.setBlock(deferredPos, state, flags, recursionLeft));
++            return false;
++        }
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !inRedstoneWorker) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this, pos, "Updating block asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
+         // CraftBukkit start - tree generation
+         if (this.captureTreeGeneration) {
+             // Paper start - Protect Bedrock and End Portal/Frames from being destroyed
+@@ -1139,7 +1150,16 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         } else if (!this.isClientSide() && this.isDebug()) {
+             return false;
+         } else {
+-            LevelChunk chunkAt = this.getChunkAt(pos);
++            LevelChunk chunkAt;
++            if (inRedstoneWorker) {
++                ChunkAccess loaded = this.getChunkIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4);
++                if (!(loaded instanceof LevelChunk lc)) {
++                    return false;
++                }
++                chunkAt = lc;
++            } else {
++                chunkAt = this.getChunkAt(pos);
++            }
+             Block block = state.getBlock();
+             // CraftBukkit start - capture blockstates
+             boolean captured = false;
+@@ -1156,12 +1176,25 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+             }
+             BlockState blockState = chunkAt.setBlockState(pos, state, flags);
+             // Imanity start - AntiXraySDK integration
+-            dev.imanity.antixray.sdk.AntiXrayAdapter adapter = dev.imanity.antixray.sdk.AntiXraySDK.getAdapter();
+-            if (adapter != null) {
+-                adapter.callBlockChange(world, pos.getX(), pos.getY(), pos.getZ(), state.getBukkitMaterial());
++            if (!inRedstoneWorker) {
++                dev.imanity.antixray.sdk.AntiXrayAdapter adapter = dev.imanity.antixray.sdk.AntiXraySDK.getAdapter();
++                if (adapter != null) {
++                    adapter.callBlockChange(world, pos.getX(), pos.getY(), pos.getZ(), state.getBukkitMaterial());
++                }
++                // Imanity end - AntiXraySDK integration
++                this.chunkPacketBlockController.onBlockChange(this, pos, state, blockState, flags, recursionLeft); // Paper - Anti-Xray
++            } else if (dev.imanity.antixray.sdk.AntiXraySDK.getAdapter() != null
++                || this.chunkPacketBlockController != io.papermc.paper.antixray.ChunkPacketBlockController.NO_OPERATION_INSTANCE) {
++                final BlockPos deferredPos = pos.immutable();
++                final BlockState oldStateRef = blockState;
++                redstoneCtx.deferAction(() -> {
++                    dev.imanity.antixray.sdk.AntiXrayAdapter adapter = dev.imanity.antixray.sdk.AntiXraySDK.getAdapter();
++                    if (adapter != null) {
++                        adapter.callBlockChange(world, deferredPos.getX(), deferredPos.getY(), deferredPos.getZ(), state.getBukkitMaterial());
++                    }
++                    this.chunkPacketBlockController.onBlockChange(this, deferredPos, state, oldStateRef, flags, recursionLeft);
++                });
+             }
+-            // Imanity end - AntiXraySDK integration
+-            this.chunkPacketBlockController.onBlockChange(this, pos, state, blockState, flags, recursionLeft); // Paper - Anti-Xray
+             // CraftBukkit end
+             if (blockState == null) {
+                 // CraftBukkit start - remove blockstate if failed (or the same)
+@@ -1248,8 +1281,21 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+                 blockState.updateIndirectNeighbourShapes(this, pos, i, recursionLeft - 1); // Don't call an event for the old block to limit event spam
+                 boolean cancelledUpdates = false; // Paper - Fix block place logic
+                 if (((ServerLevel)this).hasPhysicsEvent) { // Paper - BlockPhysicsEvent
+-                    org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(this, pos), CraftBlockData.fromData(state));
+-                    cancelledUpdates = !event.callEvent(); // Paper - Fix block place logic
++                    final org.dreeam.leaf.async.redstone.RedstoneThreadContext redstoneCtx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++                    final boolean inRedstoneWorker = redstoneCtx != null && redstoneCtx.level() == this;
++                    if (inRedstoneWorker && org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.fastEventSkip
++                        && org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                        cancelledUpdates = false;
++                    } else if (inRedstoneWorker && org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.deferPluginEvents) {
++                        final BlockPos deferredPos = pos.immutable();
++                        redstoneCtx.deferAction(() -> {
++                            org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(this, deferredPos), CraftBlockData.fromData(state));
++                            event.callEvent();
++                        });
++                    } else {
++                        org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(this, pos), CraftBlockData.fromData(state));
++                        cancelledUpdates = !event.callEvent(); // Paper - Fix block place logic
++                    }
+                 }
+                 // CraftBukkit end
+                 if (!cancelledUpdates) { // Paper - Fix block place logic
+@@ -1345,11 +1391,19 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+     public void neighborChanged(BlockState state, BlockPos pos, Block block, @Nullable Orientation orientation, boolean movedByPiston) {
+     }
+ 
++    public CollectingNeighborUpdater getActiveNeighborUpdater() {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this && this instanceof ServerLevel serverLevel) {
++            return ctx.getNeighborUpdater(serverLevel);
++        }
++        return this.neighborUpdater;
++    }
++
+     @Override
+     public void neighborShapeChanged(
+         Direction direction, BlockPos pos, BlockPos neighborPos, BlockState neighborState, @Block.UpdateFlags int flags, int recursionLeft
+     ) {
+-        this.neighborUpdater.shapeUpdate(direction, neighborState, pos, neighborPos, flags, recursionLeft);
++        this.getActiveNeighborUpdater().shapeUpdate(direction, neighborState, pos, neighborPos, flags, recursionLeft);
+     }
+ 
+     @Override
+@@ -2094,6 +2148,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+ 
+     @Override
+     public RandomSource getRandom() {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == this) {
++            return ctx.random();
++        }
+         return this.random;
+     }
+ 
+diff --git a/net/minecraft/world/level/block/ComparatorBlock.java b/net/minecraft/world/level/block/ComparatorBlock.java
+index 7e87d56cd42f27c115b575b9acf2ce9ac0953af8..f4d668c9e1f5d5caf19c0f1c8271c29261c179d8 100644
+--- a/net/minecraft/world/level/block/ComparatorBlock.java
++++ b/net/minecraft/world/level/block/ComparatorBlock.java
+@@ -168,14 +168,14 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+             boolean poweredValue = state.getValue(POWERED);
+             if (poweredValue && !shouldTurnOn) {
+                 // CraftBukkit start
+-                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 15, 0).getNewCurrent() != 0) {
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 15, 0) != 0) {
+                     return;
+                 }
+                 // CraftBukkit end
+                 level.setBlock(pos, state.setValue(POWERED, false), Block.UPDATE_CLIENTS);
+             } else if (!poweredValue && shouldTurnOn) {
+                 // CraftBukkit start
+-                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 0, 15).getNewCurrent() != 15) {
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 0, 15) != 15) {
+                     return;
+                 }
+                 // CraftBukkit end
+diff --git a/net/minecraft/world/level/block/DaylightDetectorBlock.java b/net/minecraft/world/level/block/DaylightDetectorBlock.java
+index 7a428ff04cdcff26f7c9582c388542ecc618506a..7f6df46a797ff0753bb3088b4e44ce50f63c1d28 100644
+--- a/net/minecraft/world/level/block/DaylightDetectorBlock.java
++++ b/net/minecraft/world/level/block/DaylightDetectorBlock.java
+@@ -71,7 +71,7 @@ public class DaylightDetectorBlock extends BaseEntityBlock {
+ 
+         i = Mth.clamp(i, 0, 15);
+         if (state.getValue(POWER) != i) {
+-            i = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, state.getValue(DaylightDetectorBlock.POWER), i).getNewCurrent(); // CraftBukkit - Call BlockRedstoneEvent
++            i = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, state.getValue(DaylightDetectorBlock.POWER), i); // CraftBukkit - Call BlockRedstoneEvent
+             level.setBlock(pos, state.setValue(POWER, i), Block.UPDATE_ALL);
+         }
+     }
+diff --git a/net/minecraft/world/level/block/DiodeBlock.java b/net/minecraft/world/level/block/DiodeBlock.java
+index ddb6b3dba945ca3b65d19f79948ec8184d0ae77a..d61254a9395db760d3682ecd20e4a9c713a105d5 100644
+--- a/net/minecraft/world/level/block/DiodeBlock.java
++++ b/net/minecraft/world/level/block/DiodeBlock.java
+@@ -57,14 +57,14 @@ public abstract class DiodeBlock extends HorizontalDirectionalBlock {
+             boolean shouldTurnOn = this.shouldTurnOn(level, pos, state);
+             if (poweredValue && !shouldTurnOn) {
+                 // CraftBukkit start
+-                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 15, 0).getNewCurrent() != 0) {
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 15, 0) != 0) {
+                     return;
+                 }
+                 // CraftBukkit end
+                 level.setBlock(pos, state.setValue(POWERED, false), Block.UPDATE_CLIENTS);
+             } else if (!poweredValue) {
+                 // CraftBukkit start
+-                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 0, 15).getNewCurrent() != 15) {
++                if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 0, 15) != 15) {
+                     return;
+                 }
+                 // CraftBukkit end
+diff --git a/net/minecraft/world/level/block/ObserverBlock.java b/net/minecraft/world/level/block/ObserverBlock.java
+index df0a900c249f0fd778287d055a5ad92787c7ceb5..31ba6509f19452ed54e1dca6caf682b01cbac262 100644
+--- a/net/minecraft/world/level/block/ObserverBlock.java
++++ b/net/minecraft/world/level/block/ObserverBlock.java
+@@ -51,14 +51,14 @@ public class ObserverBlock extends DirectionalBlock {
+     protected void tick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+         if (state.getValue(POWERED)) {
+             // CraftBukkit start
+-            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 15, 0).getNewCurrent() != 0) {
++            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 15, 0) != 0) {
+                 return;
+             }
+             // CraftBukkit end
+             level.setBlock(pos, state.setValue(POWERED, false), Block.UPDATE_CLIENTS);
+         } else {
+             // CraftBukkit start
+-            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 0, 15).getNewCurrent() != 15) {
++            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 0, 15) != 15) {
+                 return;
+             }
+             // CraftBukkit end
+diff --git a/net/minecraft/world/level/block/PoweredRailBlock.java b/net/minecraft/world/level/block/PoweredRailBlock.java
+index b455d7193ece81af8d9197adb91c5aa896b607b4..39b90d78a9ea86ef5a21bcc5dbb28b8e166d7489 100644
+--- a/net/minecraft/world/level/block/PoweredRailBlock.java
++++ b/net/minecraft/world/level/block/PoweredRailBlock.java
+@@ -135,7 +135,7 @@ public class PoweredRailBlock extends BaseRailBlock {
+         if (flag != poweredValue) {
+             // CraftBukkit start
+             int power = flag ? 15 : 0;
+-            int newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, power, 15 - power).getNewCurrent();
++            int newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, power, 15 - power);
+             if (newPower == power) {
+                 return;
+             }
+diff --git a/net/minecraft/world/level/block/RedStoneWireBlock.java b/net/minecraft/world/level/block/RedStoneWireBlock.java
+index a48b7ead585f0a1d0d5420914a7bb3d511d367ff..e8dd1dfa1c9029471e06004ed622c5252cbc671b 100644
+--- a/net/minecraft/world/level/block/RedStoneWireBlock.java
++++ b/net/minecraft/world/level/block/RedStoneWireBlock.java
+@@ -283,13 +283,16 @@ public class RedStoneWireBlock extends Block {
+             if (orientation != null) {
+                 source = pos.relative(orientation.getFront().getOpposite());
+             }
+-            // Leaf start - SparklyPaper - parallel world ticking
+-            if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++            // Leaf start - SparklyPaper - parallel world ticking & async redstone
++            final org.dreeam.leaf.async.redstone.RedstoneThreadContext redstoneCtx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++            if (redstoneCtx != null && redstoneCtx.level() == worldIn) {
++                redstoneCtx.getRedstoneWireTurbo().updateSurroundingRedstone(worldIn, pos, state, source);
++            } else if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) {
+                 worldIn.turbo.updateSurroundingRedstone(worldIn, pos, state, source);
+             } else {
+                 turbo.updateSurroundingRedstone(worldIn, pos, state, source);
+             }
+-            // Leaf end - parallel world ticking
++            // Leaf end - parallel world ticking & async redstone
+             return;
+         }
+         updatePowerStrength(worldIn, pos, state, orientation, blockAdded);
+@@ -307,23 +310,23 @@ public class RedStoneWireBlock extends Block {
+         int oldPower = state.getValue(POWER);
+         int newPower = ((DefaultRedstoneWireEvaluator) evaluator).calculateTargetStrength(level, pos);
+         if (oldPower != newPower) {
+-            org.bukkit.event.block.BlockRedstoneEvent event = new org.bukkit.event.block.BlockRedstoneEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), oldPower, newPower);
+-            level.getCraftServer().getPluginManager().callEvent(event);
+-
+-            newPower = event.getNewCurrent();
++            newPower = org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, oldPower, newPower);
+ 
+             if (level.getBlockState(pos) == state) {
+                 state = state.setValue(POWER, newPower);
+                 // [Space Walker] suppress shape updates and emit those manually to
+                 // bypass the new neighbor update stack.
+                 if (level.setBlock(pos, state, Block.UPDATE_KNOWN_SHAPE | Block.UPDATE_CLIENTS)) {
+-                    // Leaf start - SparklyPaper - parallel world ticking
+-                    if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++                    // Leaf start - SparklyPaper - parallel world ticking & async redstone
++                    final org.dreeam.leaf.async.redstone.RedstoneThreadContext redstoneCtx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++                    if (redstoneCtx != null && redstoneCtx.level() == level) {
++                        redstoneCtx.getRedstoneWireTurbo().updateNeighborShapes(level, pos, state);
++                    } else if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) {
+                         level.turbo.updateNeighborShapes(level, pos, state);
+                     } else {
+                         turbo.updateNeighborShapes(level, pos, state);
+                     }
+-                    // Leaf end - SparklyPaper - parallel world ticking
++                    // Leaf end - SparklyPaper - parallel world ticking & async redstone
+                 }
+             }
+         }
+@@ -340,8 +343,8 @@ public class RedStoneWireBlock extends Block {
+     }
+ 
+     public int getBlockSignal(Level level, BlockPos pos) {
+-        // Leaf start - SparklyPaper - parallel world ticking
+-        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) {
++        // Leaf start - SparklyPaper - parallel world ticking & async redstone
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) {
+             this.shouldSignalTL.set(false);
+             int bestNeighborSignal = level.getBestNeighborSignal(pos);
+             this.shouldSignalTL.set(true);
+@@ -352,7 +355,7 @@ public class RedStoneWireBlock extends Block {
+             this.shouldSignal = true;
+             return bestNeighborSignal;
+         }
+-        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper - parallel world ticking & async redstone
+     }
+ 
+     private void checkCornerChangeAt(Level level, BlockPos pos) {
+@@ -443,18 +446,18 @@ public class RedStoneWireBlock extends Block {
+ 
+     @Override
+     protected int getDirectSignal(BlockState state, BlockGetter level, BlockPos pos, Direction side) {
+-        // Leaf start - SparklyPaper - parallel world ticking
+-        boolean signal = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? this.shouldSignalTL.get() : this.shouldSignal;
++        // Leaf start - SparklyPaper - parallel world ticking & async redstone
++        boolean signal = (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) ? this.shouldSignalTL.get() : this.shouldSignal;
+         return !signal ? 0 : state.getSignal(level, pos, side);
+-        // Leaf end - SparklyPaper - parallel world ticking
++        // Leaf end - SparklyPaper - parallel world ticking & async redstone
+     }
+ 
+     @Override
+     protected int getSignal(BlockState state, BlockGetter level, BlockPos pos, Direction side) {
+-        // Leaf start - SparklyPaper - parallel world ticking
+-        final boolean signal = org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? this.shouldSignalTL.get() : this.shouldSignal;
++        // Leaf start - SparklyPaper - parallel world ticking & async redstone
++        final boolean signal = (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) ? this.shouldSignalTL.get() : this.shouldSignal;
+         if (signal && side != Direction.DOWN) {
+-            // Leaf end - SparklyPaper - parallel world ticking
++            // Leaf end - SparklyPaper - parallel world ticking & async redstone
+             int powerValue = state.getValue(POWER);
+             if (powerValue == 0) {
+                 return 0;
+@@ -486,7 +489,7 @@ public class RedStoneWireBlock extends Block {
+ 
+     @Override
+     protected boolean isSignalSource(BlockState state) {
+-        return org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled ? this.shouldSignalTL.get() : this.shouldSignal; // Leaf - SparklyPaper - parallel world ticking
++        return (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled || org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.enabled) ? this.shouldSignalTL.get() : this.shouldSignal; // Leaf - SparklyPaper - parallel world ticking & async redstone
+     }
+ 
+     public static int getColorForPower(int power) {
+diff --git a/net/minecraft/world/level/block/RedstoneLampBlock.java b/net/minecraft/world/level/block/RedstoneLampBlock.java
+index 5d56412d616eaaadd4d98ac1e94c8f554e7a4232..425c754d4792dd8c14ad2ad5aec52aeb26110daf 100644
+--- a/net/minecraft/world/level/block/RedstoneLampBlock.java
++++ b/net/minecraft/world/level/block/RedstoneLampBlock.java
+@@ -41,7 +41,7 @@ public class RedstoneLampBlock extends Block {
+                     level.scheduleTick(pos, this, 4);
+                 } else {
+                     // CraftBukkit start
+-                    if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 0, 15).getNewCurrent() != 15) {
++                    if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 0, 15) != 15) {
+                         return;
+                     }
+                     // CraftBukkit end
+@@ -55,7 +55,7 @@ public class RedstoneLampBlock extends Block {
+     protected void tick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+         if (state.getValue(LIT) && !level.hasNeighborSignal(pos)) {
+             // CraftBukkit start
+-            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChange(level, pos, 15, 0).getNewCurrent() != 0) {
++            if (org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, 15, 0) != 0) {
+                 return;
+             }
+             // CraftBukkit end
+diff --git a/net/minecraft/world/level/block/RedstoneTorchBlock.java b/net/minecraft/world/level/block/RedstoneTorchBlock.java
+index 17715d23610ace2c4051277d02e405e079387f51..edf4428cff60d439e56d28b2f5353ea87cb265df 100644
+--- a/net/minecraft/world/level/block/RedstoneTorchBlock.java
++++ b/net/minecraft/world/level/block/RedstoneTorchBlock.java
+@@ -73,7 +73,7 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+     protected void tick(BlockState state, ServerLevel level, BlockPos pos, RandomSource random) {
+         boolean hasNeighborSignal = this.hasNeighborSignal(level, pos, state);
+         // Paper start - Faster redstone torch rapid clock removal
+-        java.util.ArrayDeque<RedstoneTorchBlock.Toggle> redstoneUpdateInfos = level.redstoneUpdateInfos;
++        java.util.ArrayDeque<RedstoneTorchBlock.Toggle> redstoneUpdateInfos = getOrCreateToggleDeque(level, pos, false);
+         if (redstoneUpdateInfos != null) {
+             RedstoneTorchBlock.Toggle curr;
+             while ((curr = redstoneUpdateInfos.peek()) != null && level.getGameTime() - curr.when > 60L) {
+@@ -82,22 +82,13 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+         }
+         // Paper end - Faster redstone torch rapid clock removal
+ 
+-        // CraftBukkit start
+-        org.bukkit.plugin.PluginManager manager = level.getCraftServer().getPluginManager();
+-        org.bukkit.block.Block block = org.bukkit.craftbukkit.block.CraftBlock.at(level, pos);
+         int oldCurrent = state.getValue(LIT) ? 15 : 0;
+-
+-        org.bukkit.event.block.BlockRedstoneEvent event = new org.bukkit.event.block.BlockRedstoneEvent(block, oldCurrent, oldCurrent);
+-        // CraftBukkit end
+         if (state.getValue(LIT)) {
+             if (hasNeighborSignal) {
+                 // CraftBukkit start
+-                if (oldCurrent != 0) {
+-                    event.setNewCurrent(0);
+-                    manager.callEvent(event);
+-                    if (event.getNewCurrent() != 0) {
+-                        return;
+-                    }
++                if (oldCurrent != 0
++                    && org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, oldCurrent, 0) != 0) {
++                    return;
+                 }
+                 // CraftBukkit end
+                 level.setBlock(pos, state.setValue(LIT, false), Block.UPDATE_ALL);
+@@ -108,12 +99,9 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+             }
+         } else if (!hasNeighborSignal && !isToggledTooFrequently(level, pos, false)) {
+             // CraftBukkit start
+-            if (oldCurrent != 15) {
+-                event.setNewCurrent(15);
+-                manager.callEvent(event);
+-                if (event.getNewCurrent() != 15) {
+-                    return;
+-                }
++            if (oldCurrent != 15
++                && org.bukkit.craftbukkit.event.CraftEventFactory.callRedstoneChangeCurrent(level, pos, oldCurrent, 15) != 15) {
++                return;
+             }
+             // CraftBukkit end
+             level.setBlock(pos, state.setValue(LIT, true), Block.UPDATE_ALL);
+@@ -152,12 +140,25 @@ public class RedstoneTorchBlock extends BaseTorchBlock {
+         builder.add(LIT);
+     }
+ 
+-    private static boolean isToggledTooFrequently(Level level, BlockPos pos, boolean logToggle) {
+-        // Paper start - Faster redstone torch rapid clock removal
++    private static java.util.@Nullable ArrayDeque<RedstoneTorchBlock.Toggle> getOrCreateToggleDeque(Level level, BlockPos pos, boolean create) {
++        net.minecraft.world.level.chunk.ChunkAccess chunk = level.getChunkIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4);
++        if (chunk instanceof net.minecraft.world.level.chunk.LevelChunk levelChunk) {
++            java.util.ArrayDeque<RedstoneTorchBlock.Toggle> list = levelChunk.leaf$torchToggles;
++            if (list == null && create) {
++                list = levelChunk.leaf$torchToggles = new java.util.ArrayDeque<>();
++            }
++            return list;
++        }
+         java.util.ArrayDeque<RedstoneTorchBlock.Toggle> list = level.redstoneUpdateInfos;
+-        if (list == null) {
++        if (list == null && create) {
+             list = level.redstoneUpdateInfos = new java.util.ArrayDeque<>();
+         }
++        return list;
++    }
++
++    private static boolean isToggledTooFrequently(Level level, BlockPos pos, boolean logToggle) {
++        // Paper start - Faster redstone torch rapid clock removal
++        java.util.ArrayDeque<RedstoneTorchBlock.Toggle> list = getOrCreateToggleDeque(level, pos, true);
+         // Paper end - Faster redstone torch rapid clock removal
+         if (logToggle) {
+             list.add(new RedstoneTorchBlock.Toggle(pos.immutable(), level.getGameTime()));
+diff --git a/net/minecraft/world/level/block/state/BlockBehaviour.java b/net/minecraft/world/level/block/state/BlockBehaviour.java
+index b326d08dc75d01b35162cda95eda8b18b0feac39..61c3f27de824878611699d3abcf2fcf71f4a9112 100644
+--- a/net/minecraft/world/level/block/state/BlockBehaviour.java
++++ b/net/minecraft/world/level/block/state/BlockBehaviour.java
+@@ -169,7 +169,9 @@ public abstract class BlockBehaviour implements FeatureElement, net.caffeinemc.m
+     }
+ 
+     protected void onPlace(BlockState state, Level level, BlockPos pos, BlockState oldState, boolean movedByPiston) {
+-        org.spigotmc.AsyncCatcher.catchOp("block onPlace"); // Spigot
++        if (!org.dreeam.leaf.async.redstone.RedstoneThreadContext.isActiveFor(level)) {
++            org.spigotmc.AsyncCatcher.catchOp("block onPlace"); // Spigot
++        }
+     }
+ 
+     protected void affectNeighborsAfterRemoval(BlockState state, ServerLevel level, BlockPos pos, boolean movedByPiston) {
+diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
+index 43b5506797a52fb954a60301d41d72591427abfe..13d89c589249f7e964c0fffef337fa3556b7620e 100644
+--- a/net/minecraft/world/level/chunk/LevelChunk.java
++++ b/net/minecraft/world/level/chunk/LevelChunk.java
+@@ -150,6 +150,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     // Gale start - Airplane - optimize random calls in chunk ticking - instead of using a random every time the chunk is ticked, define when lightning strikes preemptively
+     private int lightningTick;
++    // Leaf start - async redstone per-chunk torch toggle history
++    public java.util.@Nullable ArrayDeque<net.minecraft.world.level.block.RedstoneTorchBlock.Toggle> leaf$torchToggles;
++    // Leaf end - async redstone per-chunk torch toggle history
+     // shouldDoLightning compiles down to 29 bytes, which with the default of 35 byte inlining should guarantee an inline
+     public final boolean shouldDoLightning(net.minecraft.util.RandomSource random) {
+         if (this.lightningTick-- <= 0) {
+@@ -433,7 +436,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+ 
+     @Override
+     public @Nullable BlockState setBlockState(BlockPos pos, BlockState state, @Block.UpdateFlags int flags) {
+-        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
++        final org.dreeam.leaf.async.redstone.RedstoneThreadContext redstoneCtx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        final boolean inRedstoneWorker = redstoneCtx != null && redstoneCtx.level() == this.level;
++        if (org.dreeam.leaf.config.modules.async.SparklyPaperParallelWorldTicking.enabled && !inRedstoneWorker) ca.spottedleaf.moonrise.common.util.TickThread.ensureTickThread(this.level, pos, "Updating block asynchronously"); // Leaf - SparklyPaper - parallel world ticking (additional concurrency issues logs)
+         int y = pos.getY();
+         LevelChunkSection section = this.getSection(this.getSectionIndex(y));
+         boolean hasOnlyAir = section.hasOnlyAir();
+@@ -462,31 +467,58 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+                 // Leaf end - Lithium - combined heightmap update
+                 boolean hasOnlyAir1 = section.hasOnlyAir();
+                 if (hasOnlyAir != hasOnlyAir1) {
+-                    this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, hasOnlyAir1);
+-                    this.level.getChunkSource().onSectionEmptinessChanged(this.chunkPos.x, SectionPos.blockToSectionCoord(y), this.chunkPos.z, hasOnlyAir1);
++                    if (inRedstoneWorker) {
++                        final BlockPos deferredPos = pos.immutable();
++                        final int sectionY = SectionPos.blockToSectionCoord(y);
++                        redstoneCtx.deferAction(() -> {
++                            this.level.getChunkSource().getLightEngine().updateSectionStatus(deferredPos, hasOnlyAir1);
++                            this.level.getChunkSource().onSectionEmptinessChanged(this.chunkPos.x, sectionY, this.chunkPos.z, hasOnlyAir1);
++                        });
++                    } else {
++                        this.level.getChunkSource().getLightEngine().updateSectionStatus(pos, hasOnlyAir1);
++                        this.level.getChunkSource().onSectionEmptinessChanged(this.chunkPos.x, SectionPos.blockToSectionCoord(y), this.chunkPos.z, hasOnlyAir1);
++                    }
+                 }
+ 
+                 if (LightEngine.hasDifferentLightProperties(blockState, state)) {
+-                    ProfilerFiller profilerFiller = Profiler.get();
+-                    profilerFiller.push("updateSkyLightSources");
+-                    // Paper - rewrite chunk system
+-                    profilerFiller.popPush("queueCheckLight");
+-                    this.level.getChunkSource().getLightEngine().checkBlock(pos);
+-                    profilerFiller.pop();
++                    if (inRedstoneWorker) {
++                        redstoneCtx.deferLightCheck(pos);
++                    } else {
++                        ProfilerFiller profilerFiller = Profiler.get();
++                        profilerFiller.push("updateSkyLightSources");
++                        // Paper - rewrite chunk system
++                        profilerFiller.popPush("queueCheckLight");
++                        this.level.getChunkSource().getLightEngine().checkBlock(pos);
++                        profilerFiller.pop();
++                    }
+                 }
+ 
+                 boolean flag = !blockState.is(block);
+                 boolean flag1 = (flags & Block.UPDATE_MOVE_BY_PISTON) != 0;
+                 boolean flag2 = (flags & Block.UPDATE_SKIP_BLOCK_ENTITY_SIDEEFFECTS) == 0;
+                 if (flag && blockState.hasBlockEntity() && !state.shouldChangedStateKeepBlockEntity(blockState)) {
+-                    if (!this.level.isClientSide() && flag2) {
+-                        BlockEntity blockEntity = this.level.getBlockEntity(pos);
+-                        if (blockEntity != null) {
+-                            blockEntity.preRemoveSideEffects(pos, blockState);
++                    if (inRedstoneWorker) {
++                        final BlockPos deferredPos = pos.immutable();
++                        final BlockState oldEntityState = blockState;
++                        redstoneCtx.deferAction(() -> {
++                            if (!this.level.isClientSide() && flag2) {
++                                BlockEntity blockEntity = this.level.getBlockEntity(deferredPos);
++                                if (blockEntity != null) {
++                                    blockEntity.preRemoveSideEffects(deferredPos, oldEntityState);
++                                }
++                            }
++                            this.removeBlockEntity(deferredPos);
++                        });
++                    } else {
++                        if (!this.level.isClientSide() && flag2) {
++                            BlockEntity blockEntity = this.level.getBlockEntity(pos);
++                            if (blockEntity != null) {
++                                blockEntity.preRemoveSideEffects(pos, blockState);
++                            }
+                         }
+-                    }
+ 
+-                    this.removeBlockEntity(pos);
++                        this.removeBlockEntity(pos);
++                    }
+                 }
+ 
+                 if ((flag || block instanceof BaseRailBlock)
+@@ -518,11 +550,21 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+                         if (blockEntity == null) {
+                             blockEntity = ((EntityBlock)block).newBlockEntity(pos, state);
+                             if (blockEntity != null) {
+-                                this.addAndRegisterBlockEntity(blockEntity);
++                                if (inRedstoneWorker) {
++                                    final BlockEntity createdEntity = blockEntity;
++                                    redstoneCtx.deferAction(() -> this.addAndRegisterBlockEntity(createdEntity));
++                                } else {
++                                    this.addAndRegisterBlockEntity(blockEntity);
++                                }
+                             }
+                         } else {
+                             blockEntity.setBlockState(state);
+-                            this.updateBlockEntityTicker(blockEntity);
++                            if (inRedstoneWorker) {
++                                final BlockEntity updatedEntity = blockEntity;
++                                redstoneCtx.deferAction(() -> this.updateBlockEntityTicker(updatedEntity));
++                            } else {
++                                this.updateBlockEntityTicker(blockEntity);
++                            }
+                         }
+                     }
+ 
+diff --git a/net/minecraft/world/level/redstone/NeighborUpdater.java b/net/minecraft/world/level/redstone/NeighborUpdater.java
+index 7afbff76005062b4d0dee94c6d5fdb0ea6224de9..0e402656676489fbb7915a4ec2790650bf694110 100644
+--- a/net/minecraft/world/level/redstone/NeighborUpdater.java
++++ b/net/minecraft/world/level/redstone/NeighborUpdater.java
+@@ -35,6 +35,26 @@ public interface NeighborUpdater {
+         LevelAccessor level, Direction direction, BlockPos pos, BlockPos neighborPos, BlockState neighborState, @Block.UpdateFlags int flags, int recursionLeft
+     ) {
+         BlockState blockState = level.getBlockState(pos);
++        if (level instanceof net.minecraft.server.level.ServerLevel serverLevel) {
++            org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++            if (ctx != null && ctx.level() == serverLevel) {
++                if (blockState.isAir()) {
++                    return;
++                }
++                if (!ctx.canWriteBlock(pos) || !org.dreeam.leaf.async.redstone.RedstoneBlockClassifier.isNeighborUpdateSafe(blockState.getBlock())) {
++                    final BlockPos deferredPos = pos.immutable();
++                    final BlockPos deferredNeighborPos = neighborPos.immutable();
++                    if (!ctx.canWriteBlock(pos)) {
++                        org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor exec = org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.getExecutor();
++                        if (exec != null) {
++                            exec.recordBoundaryDefer();
++                        }
++                    }
++                    ctx.deferAction(() -> executeShapeUpdate(serverLevel, direction, deferredPos, deferredNeighborPos, neighborState, flags, recursionLeft));
++                    return;
++                }
++            }
++        }
+         if ((flags & Block.UPDATE_SKIP_SHAPE_UPDATE_ON_WIRE) == 0 || !blockState.is(Blocks.REDSTONE_WIRE)) {
+             BlockState blockState1 = blockState.updateShape(level, level, pos, direction, neighborPos, neighborState, level.getRandom());
+             Block.updateOrDestroy(blockState, blockState1, level, pos, flags, recursionLeft);
+@@ -48,16 +68,54 @@ public interface NeighborUpdater {
+ 
+     static void executeUpdate(Level level, BlockState state, BlockPos pos, Block neighborBlock, @Nullable Orientation orientation, boolean movedByPiston, BlockPos sourcePos) {
+         // Paper end - Add source block to BlockPhysicsEvent
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        final boolean inRedstoneWorker = ctx != null && ctx.level() == level;
++        if (inRedstoneWorker) {
++            if (state.isAir()
++                && (!((net.minecraft.server.level.ServerLevel) level).hasPhysicsEvent
++                || (org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.fastEventSkip
++                && org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0))) {
++                return;
++            }
++            if (!ctx.canWriteBlock(pos) || !org.dreeam.leaf.async.redstone.RedstoneBlockClassifier.isNeighborUpdateSafe(state.getBlock())) {
++                final BlockPos deferredPos = pos.immutable();
++                final BlockPos deferredSourcePos = sourcePos.immutable();
++                if (!ctx.canWriteBlock(pos)) {
++                    org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor exec = org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.getExecutor();
++                    if (exec != null) {
++                        exec.recordBoundaryDefer();
++                    }
++                }
++                ctx.deferAction(() -> executeUpdate(level, level.getBlockState(deferredPos), deferredPos, neighborBlock, orientation, movedByPiston, deferredSourcePos));
++                return;
++            }
++        }
+         try {
+             if (((net.minecraft.server.level.ServerLevel) level).hasPhysicsEvent) { // Leaf - Skip BlockPhysicsEvent if no listeners
+-            // CraftBukkit start
+-            org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), org.bukkit.craftbukkit.block.data.CraftBlockData.fromData(state), org.bukkit.craftbukkit.block.CraftBlock.at(level, sourcePos)); // Paper - Add source block to BlockPhysicsEvent
+-            level.getCraftServer().getPluginManager().callEvent(event);
++                if (inRedstoneWorker && org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.fastEventSkip
++                    && org.bukkit.event.block.BlockPhysicsEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                    // Fast-path: no plugin listeners registered
++                } else if (inRedstoneWorker && org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.deferPluginEvents) {
++                    final BlockPos deferredPos = pos.immutable();
++                    final BlockPos deferredSourcePos = sourcePos.immutable();
++                    ctx.deferAction(() -> {
++                        org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(
++                            org.bukkit.craftbukkit.block.CraftBlock.at(level, deferredPos),
++                            org.bukkit.craftbukkit.block.data.CraftBlockData.fromData(state),
++                            org.bukkit.craftbukkit.block.CraftBlock.at(level, deferredSourcePos)
++                        );
++                        level.getCraftServer().getPluginManager().callEvent(event);
++                    });
++                } else {
++                    // CraftBukkit start
++                    org.bukkit.event.block.BlockPhysicsEvent event = new org.bukkit.event.block.BlockPhysicsEvent(org.bukkit.craftbukkit.block.CraftBlock.at(level, pos), org.bukkit.craftbukkit.block.data.CraftBlockData.fromData(state), org.bukkit.craftbukkit.block.CraftBlock.at(level, sourcePos)); // Paper - Add source block to BlockPhysicsEvent
++                    level.getCraftServer().getPluginManager().callEvent(event);
+ 
+-            if (event.isCancelled()) {
+-                return;
+-            }
+-            // CraftBukkit end
++                    if (event.isCancelled()) {
++                        return;
++                    }
++                    // CraftBukkit end
++                }
+             } // Leaf - Skip BlockPhysicsEvent if no listeners
+             state.handleNeighborChanged(level, pos, neighborBlock, orientation, movedByPiston);
+             // Spigot start
+diff --git a/net/minecraft/world/ticks/LevelTicks.java b/net/minecraft/world/ticks/LevelTicks.java
+index 88dca66f253240c194c1b7427cd6fd4754111872..d3035e60bbde8c02d216cb5877f503311af88f5c 100644
+--- a/net/minecraft/world/ticks/LevelTicks.java
++++ b/net/minecraft/world/ticks/LevelTicks.java
+@@ -26,6 +26,7 @@ import net.minecraft.util.Util;
+ import net.minecraft.util.profiling.Profiler;
+ import net.minecraft.util.profiling.ProfilerFiller;
+ import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.levelgen.structure.BoundingBox;
+ 
+ public class LevelTicks<T> implements LevelTickAccess<T> {
+@@ -70,6 +71,17 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+ 
+     @Override
+     public void schedule(ScheduledTick<T> tick) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null) {
++            if (tick.type() instanceof Block) {
++                @SuppressWarnings("unchecked")
++                ScheduledTick<Block> blockTick = (ScheduledTick<Block>) tick;
++                ctx.deferScheduledTick(blockTick);
++            } else {
++                ctx.deferAction(() -> this.schedule(tick));
++            }
++            return;
++        }
+         long packedChunkPos = ChunkPos.asLong(tick.pos());
+         LevelChunkTicks<T> levelChunkTicks = this.allContainers.get(packedChunkPos);
+         if (levelChunkTicks == null) {
+@@ -79,6 +91,31 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+         }
+     }
+ 
++    public Queue<ScheduledTick<T>> collectTicksForExternalRun(long gameTime, int maxAllowedTicks, ProfilerFiller profilerFiller) {
++        profilerFiller.push("collect");
++        this.collectTicks(gameTime, maxAllowedTicks, profilerFiller);
++        this.calculateTickSetIfNeeded();
++        profilerFiller.popPush("run");
++        profilerFiller.incrementCounter("ticksToRun", this.toRunThisTick.size());
++        return this.toRunThisTick;
++    }
++
++    public void markAlreadyRunFromExternal(ScheduledTick<T> scheduledTick) {
++        this.alreadyRunThisTick.add(scheduledTick);
++    }
++
++    public void removeFromToRunSet(ScheduledTick<T> scheduledTick) {
++        if (!this.toRunThisTickSet.isEmpty()) {
++            this.toRunThisTickSet.remove(scheduledTick);
++        }
++    }
++
++    public void cleanupAfterExternalRun(ProfilerFiller profilerFiller) {
++        profilerFiller.popPush("cleanup");
++        this.cleanupAfterTick();
++        profilerFiller.pop();
++    }
++
+     public void tick(long gameTime, int maxAllowedTicks, BiConsumer<BlockPos, T> ticker) {
+         ProfilerFiller profilerFiller = Profiler.get();
+         profilerFiller.push("collect");
+@@ -205,6 +242,13 @@ public class LevelTicks<T> implements LevelTickAccess<T> {
+ 
+     @Override
+     public boolean willTickThisTick(BlockPos pos, T type) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null) {
++            if (type instanceof Block block && ctx.hasTickAlreadyRun(pos, block)) {
++                return false;
++            }
++            return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
++        }
+         this.calculateTickSetIfNeeded();
+         return this.toRunThisTickSet.contains(ScheduledTick.probe(type, pos));
+     }
+diff --git a/org/purpurmc/purpur/PurpurConfig.java b/org/purpurmc/purpur/PurpurConfig.java
+index 8c8d56067a7b7d95f5ff816ccb64210e81969d80..27b64d7325da9c9ee76cd6288e026cc308efeebd 100644
+--- a/org/purpurmc/purpur/PurpurConfig.java
++++ b/org/purpurmc/purpur/PurpurConfig.java
+@@ -189,6 +189,8 @@ public class PurpurConfig {
+     public static String ramCommandOutput = "<green>Ram Usage: <used>/<xmx> (<percent>)";
+     public static String rambarCommandOutput = "<green>Rambar toggled <onoff> for <target>";
+     public static String tpsbarCommandOutput = "<green>Tpsbar toggled <onoff> for <target>";
++    public static String redstonebarCommandOutput = "<green>Redstonebar toggled <onoff> for <target>";
++    public static String itembarCommandOutput = "<green>Itembar toggled <onoff> for <target>";
+     public static String dontRunWithScissors = "<red><italic>Don't run with scissors!";
+     public static String uptimeCommandOutput = "<green>Server uptime is <uptime>";
+     public static String unverifiedUsername = "default";
+@@ -217,6 +219,8 @@ public class PurpurConfig {
+         ramCommandOutput = getString("settings.messages.ram-command-output", ramCommandOutput);
+         rambarCommandOutput = getString("settings.messages.rambar-command-output", rambarCommandOutput);
+         tpsbarCommandOutput = getString("settings.messages.tpsbar-command-output", tpsbarCommandOutput);
++        redstonebarCommandOutput = getString("settings.messages.redstonebar-command-output", redstonebarCommandOutput);
++        itembarCommandOutput = getString("settings.messages.itembar-command-output", itembarCommandOutput);
+         dontRunWithScissors = getString("settings.messages.dont-run-with-scissors", dontRunWithScissors);
+         uptimeCommandOutput = getString("settings.messages.uptime-command-output", uptimeCommandOutput);
+         unverifiedUsername = getString("settings.messages.unverified-username", unverifiedUsername);
+@@ -273,6 +277,24 @@ public class PurpurConfig {
+     public static String commandTPSBarTextColorMedium = "<gradient:#ffff55:#ffaa00><text></gradient>";
+     public static String commandTPSBarTextColorLow = "<gradient:#ff5555:#aa0000><text></gradient>";
+     public static int commandTPSBarTickInterval = 20;
++    public static String commandRedstoneBarTitle = "<gray>Redstone<yellow>:</yellow> <usage>/<max> MSPT<yellow>:</yellow> <mspt> Threads<yellow>:</yellow> <threads> Inseln<yellow>:</yellow> <islands>";
++    public static BossBar.Overlay commandRedstoneBarProgressOverlay = BossBar.Overlay.NOTCHED_20;
++    public static BossBar.Color commandRedstoneBarProgressColorGood = BossBar.Color.GREEN;
++    public static BossBar.Color commandRedstoneBarProgressColorMedium = BossBar.Color.YELLOW;
++    public static BossBar.Color commandRedstoneBarProgressColorLow = BossBar.Color.RED;
++    public static String commandRedstoneBarTextColorGood = "<gradient:#55ff55:#00aa00><text></gradient>";
++    public static String commandRedstoneBarTextColorMedium = "<gradient:#ffff55:#ffaa00><text></gradient>";
++    public static String commandRedstoneBarTextColorLow = "<gradient:#ff5555:#aa0000><text></gradient>";
++    public static int commandRedstoneBarTickInterval = 20;
++    public static String commandItemBarTitle = "<gray>Items<yellow>:</yellow> <count> CPU<yellow>:</yellow> <usage>/<max> MSPT<yellow>:</yellow> <mspt> Wo<yellow>:</yellow> <where> <gray>(<threads>)</gray>";
++    public static BossBar.Overlay commandItemBarProgressOverlay = BossBar.Overlay.NOTCHED_20;
++    public static BossBar.Color commandItemBarProgressColorGood = BossBar.Color.GREEN;
++    public static BossBar.Color commandItemBarProgressColorMedium = BossBar.Color.YELLOW;
++    public static BossBar.Color commandItemBarProgressColorLow = BossBar.Color.RED;
++    public static String commandItemBarTextColorGood = "<gradient:#55ff55:#00aa00><text></gradient>";
++    public static String commandItemBarTextColorMedium = "<gradient:#ffff55:#ffaa00><text></gradient>";
++    public static String commandItemBarTextColorLow = "<gradient:#ff5555:#aa0000><text></gradient>";
++    public static int commandItemBarTickInterval = 20;
+     public static String commandCompassBarTitle = "S  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  SW  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  W  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  NW  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  N  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  NE  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  E  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  SE  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  S  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  SW  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  W  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  NW  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  N  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  NE  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  E  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  SE  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  \u25C8  \u00B7  ";
+     public static BossBar.Overlay commandCompassBarProgressOverlay = BossBar.Overlay.PROGRESS;
+     public static BossBar.Color commandCompassBarProgressColor = BossBar.Color.BLUE;
+@@ -311,6 +333,26 @@ public class PurpurConfig {
+         commandTPSBarTextColorLow = getString("settings.command.tpsbar.text-color.low", commandTPSBarTextColorLow);
+         commandTPSBarTickInterval = getInt("settings.command.tpsbar.tick-interval", commandTPSBarTickInterval);
+ 
++        commandRedstoneBarTitle = getString("settings.command.redstonebar.title", commandRedstoneBarTitle);
++        commandRedstoneBarProgressOverlay = BossBar.Overlay.valueOf(getString("settings.command.redstonebar.overlay", commandRedstoneBarProgressOverlay.name()));
++        commandRedstoneBarProgressColorGood = BossBar.Color.valueOf(getString("settings.command.redstonebar.progress-color.good", commandRedstoneBarProgressColorGood.name()));
++        commandRedstoneBarProgressColorMedium = BossBar.Color.valueOf(getString("settings.command.redstonebar.progress-color.medium", commandRedstoneBarProgressColorMedium.name()));
++        commandRedstoneBarProgressColorLow = BossBar.Color.valueOf(getString("settings.command.redstonebar.progress-color.low", commandRedstoneBarProgressColorLow.name()));
++        commandRedstoneBarTextColorGood = getString("settings.command.redstonebar.text-color.good", commandRedstoneBarTextColorGood);
++        commandRedstoneBarTextColorMedium = getString("settings.command.redstonebar.text-color.medium", commandRedstoneBarTextColorMedium);
++        commandRedstoneBarTextColorLow = getString("settings.command.redstonebar.text-color.low", commandRedstoneBarTextColorLow);
++        commandRedstoneBarTickInterval = getInt("settings.command.redstonebar.tick-interval", commandRedstoneBarTickInterval);
++
++        commandItemBarTitle = getString("settings.command.itembar.title", commandItemBarTitle);
++        commandItemBarProgressOverlay = BossBar.Overlay.valueOf(getString("settings.command.itembar.overlay", commandItemBarProgressOverlay.name()));
++        commandItemBarProgressColorGood = BossBar.Color.valueOf(getString("settings.command.itembar.progress-color.good", commandItemBarProgressColorGood.name()));
++        commandItemBarProgressColorMedium = BossBar.Color.valueOf(getString("settings.command.itembar.progress-color.medium", commandItemBarProgressColorMedium.name()));
++        commandItemBarProgressColorLow = BossBar.Color.valueOf(getString("settings.command.itembar.progress-color.low", commandItemBarProgressColorLow.name()));
++        commandItemBarTextColorGood = getString("settings.command.itembar.text-color.good", commandItemBarTextColorGood);
++        commandItemBarTextColorMedium = getString("settings.command.itembar.text-color.medium", commandItemBarTextColorMedium);
++        commandItemBarTextColorLow = getString("settings.command.itembar.text-color.low", commandItemBarTextColorLow);
++        commandItemBarTickInterval = getInt("settings.command.itembar.tick-interval", commandItemBarTickInterval);
++
+         commandCompassBarTitle = getString("settings.command.compass.title", commandCompassBarTitle);
+         commandCompassBarProgressOverlay = BossBar.Overlay.valueOf(getString("settings.command.compass.overlay", commandCompassBarProgressOverlay.name()));
+         commandCompassBarProgressColor = BossBar.Color.valueOf(getString("settings.command.compass.progress-color", commandCompassBarProgressColor.name()));
+diff --git a/org/purpurmc/purpur/command/ItemBarCommand.java b/org/purpurmc/purpur/command/ItemBarCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..577fc016bc2f21fa704dc277334456e59ee10c72
+--- /dev/null
++++ b/org/purpurmc/purpur/command/ItemBarCommand.java
+@@ -0,0 +1,47 @@
++package org.purpurmc.purpur.command;
++
++import com.mojang.brigadier.CommandDispatcher;
++import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.format.NamedTextColor;
++import net.kyori.adventure.text.minimessage.MiniMessage;
++import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
++import net.minecraft.commands.CommandSourceStack;
++import net.minecraft.commands.Commands;
++import net.minecraft.commands.arguments.EntityArgument;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.server.permissions.Permissions;
++import org.purpurmc.purpur.PurpurConfig;
++import org.purpurmc.purpur.task.ItemBarTask;
++
++import java.util.Collection;
++import java.util.Collections;
++
++public class ItemBarCommand {
++    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
++        dispatcher.register(Commands.literal("itembar")
++            .requires(listener -> listener.hasPermission(Permissions.COMMANDS_GAMEMASTER, "bukkit.command.itembar"))
++            .executes(context -> execute(context.getSource(), Collections.singleton(context.getSource().getPlayerOrException())))
++            .then(Commands.argument("targets", EntityArgument.players())
++                .requires(listener -> listener.hasPermission(Permissions.COMMANDS_GAMEMASTER, "bukkit.command.itembar.other"))
++                .executes(context -> execute(context.getSource(), EntityArgument.getPlayers(context, "targets")))
++            )
++        );
++    }
++
++    private static int execute(CommandSourceStack sender, Collection<ServerPlayer> targets) {
++        for (ServerPlayer player : targets) {
++            boolean result = ItemBarTask.instance().togglePlayer(player.getBukkitEntity());
++            player.itemBar(result);
++
++            Component output = MiniMessage.miniMessage().deserialize(
++                PurpurConfig.itembarCommandOutput,
++                Placeholder.component("onoff", Component.translatable(result ? "options.on" : "options.off")
++                    .color(result ? NamedTextColor.GREEN : NamedTextColor.RED)),
++                Placeholder.parsed("target", player.getGameProfile().name())
++            );
++
++            sender.sendSuccess(output, false);
++        }
++        return targets.size();
++    }
++}
+diff --git a/org/purpurmc/purpur/command/RedstoneBarCommand.java b/org/purpurmc/purpur/command/RedstoneBarCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca3c0395345ef496ec2a4174048a061df59deabf
+--- /dev/null
++++ b/org/purpurmc/purpur/command/RedstoneBarCommand.java
+@@ -0,0 +1,47 @@
++package org.purpurmc.purpur.command;
++
++import com.mojang.brigadier.CommandDispatcher;
++import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.format.NamedTextColor;
++import net.kyori.adventure.text.minimessage.MiniMessage;
++import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
++import net.minecraft.commands.CommandSourceStack;
++import net.minecraft.commands.Commands;
++import net.minecraft.commands.arguments.EntityArgument;
++import net.minecraft.server.level.ServerPlayer;
++import net.minecraft.server.permissions.Permissions;
++import org.purpurmc.purpur.PurpurConfig;
++import org.purpurmc.purpur.task.RedstoneBarTask;
++
++import java.util.Collection;
++import java.util.Collections;
++
++public class RedstoneBarCommand {
++    public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
++        dispatcher.register(Commands.literal("redstonebar")
++            .requires(listener -> listener.hasPermission(Permissions.COMMANDS_GAMEMASTER, "bukkit.command.redstonebar"))
++            .executes(context -> execute(context.getSource(), Collections.singleton(context.getSource().getPlayerOrException())))
++            .then(Commands.argument("targets", EntityArgument.players())
++                .requires(listener -> listener.hasPermission(Permissions.COMMANDS_GAMEMASTER, "bukkit.command.redstonebar.other"))
++                .executes(context -> execute(context.getSource(), EntityArgument.getPlayers(context, "targets")))
++            )
++        );
++    }
++
++    private static int execute(CommandSourceStack sender, Collection<ServerPlayer> targets) {
++        for (ServerPlayer player : targets) {
++            boolean result = RedstoneBarTask.instance().togglePlayer(player.getBukkitEntity());
++            player.redstoneBar(result);
++
++            Component output = MiniMessage.miniMessage().deserialize(
++                PurpurConfig.redstonebarCommandOutput,
++                Placeholder.component("onoff", Component.translatable(result ? "options.on" : "options.off")
++                    .color(result ? NamedTextColor.GREEN : NamedTextColor.RED)),
++                Placeholder.parsed("target", player.getGameProfile().name())
++            );
++
++            sender.sendSuccess(output, false);
++        }
++        return targets.size();
++    }
++}
+diff --git a/org/purpurmc/purpur/task/BossBarTask.java b/org/purpurmc/purpur/task/BossBarTask.java
+index 3c3d4cd52db93b97a40321030a70ebc282c9636b..acc511a7d386659a921182b44805013c0ba459ac 100644
+--- a/org/purpurmc/purpur/task/BossBarTask.java
++++ b/org/purpurmc/purpur/task/BossBarTask.java
+@@ -91,12 +91,16 @@ public abstract class BossBarTask extends BukkitRunnable {
+     public static void startAll() {
+         RamBarTask.instance().start();
+         TPSBarTask.instance().start();
++        RedstoneBarTask.instance().start();
++        ItemBarTask.instance().start();
+         CompassTask.instance().start();
+     }
+ 
+     public static void stopAll() {
+         RamBarTask.instance().stop();
+         TPSBarTask.instance().stop();
++        RedstoneBarTask.instance().stop();
++        ItemBarTask.instance().stop();
+         CompassTask.instance().stop();
+     }
+ 
+@@ -108,6 +112,12 @@ public abstract class BossBarTask extends BukkitRunnable {
+         if (player.tpsBar()) {
+             TPSBarTask.instance().addPlayer(bukkit);
+         }
++        if (player.redstoneBar()) {
++            RedstoneBarTask.instance().addPlayer(bukkit);
++        }
++        if (player.itemBar()) {
++            ItemBarTask.instance().addPlayer(bukkit);
++        }
+         if (player.compassBar()) {
+             CompassTask.instance().addPlayer(bukkit);
+         }
+@@ -116,6 +126,8 @@ public abstract class BossBarTask extends BukkitRunnable {
+     public static void removeFromAll(Player player) {
+         RamBarTask.instance().removePlayer(player);
+         TPSBarTask.instance().removePlayer(player);
++        RedstoneBarTask.instance().removePlayer(player);
++        ItemBarTask.instance().removePlayer(player);
+         CompassTask.instance().removePlayer(player);
+     }
+ }
+diff --git a/org/purpurmc/purpur/task/ItemBarTask.java b/org/purpurmc/purpur/task/ItemBarTask.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd77cd3a8c7
+--- /dev/null
++++ b/org/purpurmc/purpur/task/ItemBarTask.java
+@@ -0,0 +1,129 @@
++package org.purpurmc.purpur.task;
++
++import net.kyori.adventure.bossbar.BossBar;
++import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.minimessage.MiniMessage;
++import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
++import org.bukkit.entity.Player;
++import org.dreeam.leaf.async.item.AsyncItemExecutor;
++import org.dreeam.leaf.config.modules.async.AsyncItemConfig;
++import org.purpurmc.purpur.PurpurConfig;
++
++public class ItemBarTask extends BossBarTask {
++    private static ItemBarTask instance;
++    private double usagePercent = 0.0D;
++    private double maxPercent = 100.0D;
++    private double mspt = 0.0D;
++    private int activeThreads = 1;
++    private int droppedEntities = 0;
++    private int totalStackItems = 0;
++    private String hotspotSummary = "Keine";
++    private int tick = 0;
++
++    public static ItemBarTask instance() {
++        if (instance == null) {
++            instance = new ItemBarTask();
++        }
++        return instance;
++    }
++
++    @Override
++    BossBar createBossBar() {
++        return BossBar.bossBar(Component.text(""), 0.0F, instance().getBossBarColor(), PurpurConfig.commandItemBarProgressOverlay);
++    }
++
++    @Override
++    void updateBossBar(BossBar bossbar, Player player) {
++        String countText = this.droppedEntities > 0
++            ? String.format("%d (%dx)", this.droppedEntities, this.totalStackItems)
++            : "0";
++        bossbar.progress(getBossBarProgress());
++        bossbar.color(getBossBarColor());
++        bossbar.name(MiniMessage.miniMessage().deserialize(
++            PurpurConfig.commandItemBarTitle,
++            Placeholder.unparsed("count", countText),
++            Placeholder.component("usage", getUsageColor()),
++            Placeholder.unparsed("max", String.format("%.0f%%", this.maxPercent)),
++            Placeholder.component("mspt", getMSPTColor()),
++            Placeholder.unparsed("where", this.hotspotSummary),
++            Placeholder.unparsed("threads", AsyncItemConfig.enabled ? (this.activeThreads + "T") : "OFF")
++        ));
++    }
++
++    @Override
++    public void run() {
++        if (++this.tick < PurpurConfig.commandItemBarTickInterval) {
++            return;
++        }
++        this.tick = 0;
++
++        AsyncItemExecutor executor = AsyncItemConfig.getExecutor();
++        if (AsyncItemConfig.enabled && executor != null) {
++            AsyncItemExecutor.Stats stats = executor.getStats();
++            this.usagePercent = stats.usagePercent();
++            this.maxPercent = stats.maxPercent(true);
++            this.mspt = stats.averageWallMspt();
++            this.activeThreads = executor.parallelism();
++            this.droppedEntities = stats.lastDroppedEntities();
++            this.totalStackItems = stats.lastTotalStackItems();
++            this.hotspotSummary = stats.lastHotspotSummary();
++        } else {
++            AsyncItemExecutor.Stats seq = AsyncItemExecutor.getSequentialFallbackStats();
++            this.usagePercent = seq.usagePercent();
++            this.maxPercent = 100.0D;
++            this.mspt = seq.averageWallMspt();
++            this.activeThreads = 1;
++            this.droppedEntities = seq.lastDroppedEntities();
++            this.totalStackItems = seq.lastTotalStackItems();
++            this.hotspotSummary = seq.lastHotspotSummary();
++        }
++
++        super.run();
++    }
++
++    private float getBossBarProgress() {
++        double max = Math.max(100.0D, this.maxPercent);
++        return Math.max(Math.min((float) (this.usagePercent / max), 1.0F), 0.0F);
++    }
++
++    private double loadRatio() {
++        double max = Math.max(100.0D, this.maxPercent);
++        return this.usagePercent / max;
++    }
++
++    private BossBar.Color getBossBarColor() {
++        double ratio = loadRatio();
++        if (ratio < 0.60D) {
++            return PurpurConfig.commandItemBarProgressColorGood;
++        } else if (ratio < 0.85D) {
++            return PurpurConfig.commandItemBarProgressColorMedium;
++        } else {
++            return PurpurConfig.commandItemBarProgressColorLow;
++        }
++    }
++
++    private Component getUsageColor() {
++        double ratio = loadRatio();
++        String color;
++        if (ratio < 0.60D) {
++            color = PurpurConfig.commandItemBarTextColorGood;
++        } else if (ratio < 0.85D) {
++            color = PurpurConfig.commandItemBarTextColorMedium;
++        } else {
++            color = PurpurConfig.commandItemBarTextColorLow;
++        }
++        return MiniMessage.miniMessage().deserialize(color, Placeholder.parsed("text", String.format("%.1f%%", this.usagePercent)));
++    }
++
++    private Component getMSPTColor() {
++        String color;
++        if (this.mspt < 25.0D) {
++            color = PurpurConfig.commandItemBarTextColorGood;
++        } else if (this.mspt < 45.0D) {
++            color = PurpurConfig.commandItemBarTextColorMedium;
++        } else {
++            color = PurpurConfig.commandItemBarTextColorLow;
++        }
++        return MiniMessage.miniMessage().deserialize(color, Placeholder.parsed("text", String.format("%.2f", this.mspt)));
++    }
++}
+diff --git a/org/purpurmc/purpur/task/RedstoneBarTask.java b/org/purpurmc/purpur/task/RedstoneBarTask.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..893d97fa5529cac3c708210922c35a106750e12d
+--- /dev/null
++++ b/org/purpurmc/purpur/task/RedstoneBarTask.java
+@@ -0,0 +1,118 @@
++package org.purpurmc.purpur.task;
++
++import net.kyori.adventure.bossbar.BossBar;
++import net.kyori.adventure.text.Component;
++import net.kyori.adventure.text.minimessage.MiniMessage;
++import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
++import org.bukkit.entity.Player;
++import org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor;
++import org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig;
++import org.purpurmc.purpur.PurpurConfig;
++
++public class RedstoneBarTask extends BossBarTask {
++    private static RedstoneBarTask instance;
++    private double usagePercent = 0.0D;
++    private double maxPercent = 100.0D;
++    private double mspt = 0.0D;
++    private int activeThreads = 1;
++    private double islands = 0.0D;
++    private int tick = 0;
++
++    public static RedstoneBarTask instance() {
++        if (instance == null) {
++            instance = new RedstoneBarTask();
++        }
++        return instance;
++    }
++
++    @Override
++    BossBar createBossBar() {
++        return BossBar.bossBar(Component.text(""), 0.0F, instance().getBossBarColor(), PurpurConfig.commandRedstoneBarProgressOverlay);
++    }
++
++    @Override
++    void updateBossBar(BossBar bossbar, Player player) {
++        bossbar.progress(getBossBarProgress());
++        bossbar.color(getBossBarColor());
++        bossbar.name(MiniMessage.miniMessage().deserialize(PurpurConfig.commandRedstoneBarTitle,
++            Placeholder.component("usage", getUsageColor()),
++            Placeholder.unparsed("max", String.format("%.0f%%", this.maxPercent)),
++            Placeholder.component("mspt", getMSPTColor()),
++            Placeholder.unparsed("threads", AsyncRedstoneConfig.enabled ? (this.activeThreads + "T") : "OFF"),
++            Placeholder.unparsed("islands", String.format("%.1f", this.islands))
++        ));
++    }
++
++    @Override
++    public void run() {
++        if (++this.tick < PurpurConfig.commandRedstoneBarTickInterval) {
++            return;
++        }
++        this.tick = 0;
++
++        AsyncRedstoneExecutor executor = AsyncRedstoneConfig.getExecutor();
++        if (AsyncRedstoneConfig.enabled && executor != null) {
++            AsyncRedstoneExecutor.Stats stats = executor.getStats();
++            this.usagePercent = stats.usagePercent();
++            this.maxPercent = stats.maxPercent(true);
++            this.mspt = stats.averageWallMspt();
++            this.activeThreads = executor.parallelism();
++            this.islands = stats.averageIslands();
++        } else {
++            AsyncRedstoneExecutor.Stats seqStats = AsyncRedstoneExecutor.getSequentialFallbackStats();
++            this.usagePercent = seqStats.usagePercent();
++            this.maxPercent = 100.0D;
++            this.mspt = seqStats.averageWallMspt();
++            this.activeThreads = 1;
++            this.islands = 0.0D;
++        }
++
++        super.run();
++    }
++
++    private float getBossBarProgress() {
++        double max = Math.max(100.0D, this.maxPercent);
++        return Math.max(Math.min((float) (this.usagePercent / max), 1.0F), 0.0F);
++    }
++
++    private double loadRatio() {
++        double max = Math.max(100.0D, this.maxPercent);
++        return this.usagePercent / max;
++    }
++
++    private BossBar.Color getBossBarColor() {
++        double ratio = loadRatio();
++        if (ratio < 0.60D) {
++            return PurpurConfig.commandRedstoneBarProgressColorGood;
++        } else if (ratio < 0.85D) {
++            return PurpurConfig.commandRedstoneBarProgressColorMedium;
++        } else {
++            return PurpurConfig.commandRedstoneBarProgressColorLow;
++        }
++    }
++
++    private Component getUsageColor() {
++        double ratio = loadRatio();
++        String color;
++        if (ratio < 0.60D) {
++            color = PurpurConfig.commandRedstoneBarTextColorGood;
++        } else if (ratio < 0.85D) {
++            color = PurpurConfig.commandRedstoneBarTextColorMedium;
++        } else {
++            color = PurpurConfig.commandRedstoneBarTextColorLow;
++        }
++        return MiniMessage.miniMessage().deserialize(color, Placeholder.parsed("text", String.format("%.1f%%", this.usagePercent)));
++    }
++
++    private Component getMSPTColor() {
++        String color;
++        if (this.mspt < 25.0D) {
++            color = PurpurConfig.commandRedstoneBarTextColorGood;
++        } else if (this.mspt < 45.0D) {
++            color = PurpurConfig.commandRedstoneBarTextColorMedium;
++        } else {
++            color = PurpurConfig.commandRedstoneBarTextColorLow;
++        }
++        return MiniMessage.miniMessage().deserialize(color, Placeholder.parsed("text", String.format("%.2f", this.mspt)));
++    }
++}

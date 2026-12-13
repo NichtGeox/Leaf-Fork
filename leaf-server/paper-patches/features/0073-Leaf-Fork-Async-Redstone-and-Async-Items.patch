@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: NichtGeox <NichtGeox@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 13:50:56 +0100
+Subject: [PATCH] Leaf Fork Async Redstone and Async Items
+
+
+diff --git a/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java b/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
+index 59d9d00f7526409cce03b774aff1e88cfa26e71a..fc310872bcad33ac3956d0f5c8c1a9e97c161581 100644
+--- a/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
++++ b/src/main/java/io/papermc/paper/configuration/WorldConfiguration.java
+@@ -589,7 +589,9 @@ public class WorldConfiguration extends ConfigurationPart {
+     public class Misc extends ConfigurationPart {
+         public boolean updatePathfindingOnBlockUpdate = true;
+         public boolean showSignClickCommandFailureMsgsToPlayer = false;
+-        public RedstoneImplementation redstoneImplementation = RedstoneImplementation.VANILLA;
++        public RedstoneImplementation redstoneImplementation = org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.defaultAlternateCurrent
++            ? RedstoneImplementation.ALTERNATE_CURRENT
++            : RedstoneImplementation.VANILLA;
+         public AlternateCurrentUpdateOrder alternateCurrentUpdateOrder = AlternateCurrentUpdateOrder.HORIZONTAL_FIRST_OUTWARD;
+         public boolean disableEndCredits = false;
+         public DoubleOr.Default maxLeashDistance = DoubleOr.Default.USE_DEFAULT;
+diff --git a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+index 138d8c1f78dea434cb7f1b8b1e39bdf38e55e58a..ced217af163b3a898be53620bb532a2367bc910b 100644
+--- a/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
++++ b/src/main/java/org/bukkit/craftbukkit/event/CraftEventFactory.java
+@@ -1557,6 +1557,24 @@ public class CraftEventFactory {
+         return callRedstoneChange(level, pos, oldCurrent, newCurrent).getNewCurrent() == newCurrent;
+     }
+ 
++    public static int callRedstoneChangeCurrent(LevelAccessor level, BlockPos pos, int oldCurrent, int newCurrent) {
++        if (level instanceof net.minecraft.server.level.ServerLevel serverLevel) {
++            org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++            if (ctx != null && ctx.level() == serverLevel) {
++                if (org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.fastEventSkip
++                    && BlockRedstoneEvent.getHandlerList().getRegisteredListeners().length == 0) {
++                    return newCurrent;
++                }
++                if (org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig.deferPluginEvents) {
++                    final BlockPos deferredPos = pos.immutable();
++                    ctx.deferAction(() -> callRedstoneChange(serverLevel, deferredPos, oldCurrent, newCurrent));
++                    return newCurrent;
++                }
++            }
++        }
++        return callRedstoneChange(level, pos, oldCurrent, newCurrent).getNewCurrent();
++    }
++
+     public static BlockRedstoneEvent callRedstoneChange(LevelAccessor level, BlockPos pos, int oldCurrent, int newCurrent) {
+         BlockRedstoneEvent event = new BlockRedstoneEvent(CraftBlock.at(level, pos), oldCurrent, newCurrent); // todo normalize newCurrent change outcome
+         event.callEvent();

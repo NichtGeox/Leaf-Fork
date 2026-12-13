@@ -51,6 +51,10 @@ public class LeafGlobalConfig {
         configFile.save();
     }
 
+    public void set(String path, Object value) {
+        configFile.set(path, value);
+    }
+
     // Config Utilities
 
     /* getAndSet */

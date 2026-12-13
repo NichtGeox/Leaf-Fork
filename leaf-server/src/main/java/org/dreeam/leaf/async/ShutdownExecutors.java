@@ -3,8 +3,11 @@ package org.dreeam.leaf.async;
 import net.minecraft.server.MinecraftServer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.dreeam.leaf.async.item.AsyncItemExecutor;
 import org.dreeam.leaf.async.path.AsyncPathProcessor;
 import org.dreeam.leaf.async.tracker.AsyncTracker;
+import org.dreeam.leaf.config.modules.async.AsyncItemConfig;
+import org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig;
 
 import java.util.concurrent.TimeUnit;
 
@@ -46,6 +49,16 @@ public class ShutdownExecutors {
                 AsyncPathProcessor.PATH_PROCESSING_EXECUTOR.awaitTermination(10L, TimeUnit.SECONDS);
             } catch (InterruptedException ignored) {
             }
+        }
+
+        if (AsyncRedstoneConfig.getExecutor() != null) {
+            LOGGER.info("Waiting for async redstone executor to shutdown...");
+            AsyncRedstoneConfig.shutdownExecutor();
+        }
+
+        if (AsyncItemConfig.getExecutor() != null) {
+            LOGGER.info("Waiting for async item executor to shutdown...");
+            AsyncItemConfig.shutdownExecutor();
         }
     }
 }
