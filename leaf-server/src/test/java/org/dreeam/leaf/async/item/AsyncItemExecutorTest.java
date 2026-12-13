@@ -123,4 +123,31 @@ public class AsyncItemExecutorTest {
         );
         assertEquals(0.06D * 0.98D, afterBubble.y, 1.0E-6, "BubbleColumn upward Y boost must not be overwritten");
     }
+
+    @Test
+    void mergesAsymmetricTickPhaseItemsWhenOnlyOneSideIsDue() {
+        AsyncItemExecutor executor = new AsyncItemExecutor(2);
+        try {
+            // Item 0 was dropped on a different tick (due = false right now), Item 1 is due this tick (due = true).
+            // Vanilla merges neighbours on initiator's tick without requiring neighbour.tickCount % interval == 0.
+            ItemStack boneSmall = new ItemStack(Items.BONE, 3);
+            ItemStack boneLarge = new ItemStack(Items.BONE, 12);
+            ItemStack boneNeitherDueA = new ItemStack(Items.BONE, 4);
+            ItemStack boneNeitherDueB = new ItemStack(Items.BONE, 5);
+
+            List<AsyncItemEngine.MergeCandidateInput> inputs = List.of(
+                new AsyncItemEngine.MergeCandidateInput(0, 10.0, 64.0, 10.0, boneLarge, null, true, false),
+                new AsyncItemEngine.MergeCandidateInput(1, 10.3, 64.0, 10.2, boneSmall, null, true, true),
+                new AsyncItemEngine.MergeCandidateInput(2, 50.0, 64.0, 50.0, boneNeitherDueA, null, true, false),
+                new AsyncItemEngine.MergeCandidateInput(3, 50.2, 64.0, 50.1, boneNeitherDueB, null, true, false)
+            );
+
+            int[] partners = AsyncItemEngine.solveSpatialMerges(executor, inputs, 0.5D, false, null);
+            assertEquals(0, partners[1], "Due item must still merge into non-due larger neighbour in the spatial grid");
+            assertEquals(-1, partners[2]);
+            assertEquals(-1, partners[3], "Two non-due items should wait until either hits its merge interval");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
 }

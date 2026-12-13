@@ -27,7 +27,7 @@
 - **Live-Konfiguration In-Game (`/leaf redstone` & `/leaf items`):**
   Aktivieren/Deaktivieren, Thread-Skalierung, Budget-Balancing und `Pool-Share`-Auslastung im laufenden Betrieb ohne Server-Neustart.
 - **Automatisierte Tests:**
-  `AsyncRedstoneTestSuite` (16 Tests, inkl. `SlotRotatingPoolTest`) und `AsyncItemTestSuite` (4 Tests) = **20/20 Unit-Tests bestanden**.
+  `AsyncRedstoneTestSuite` (16 Tests, inkl. `SlotRotatingPoolTest`) und `AsyncItemTestSuite` (5 Tests) = **21/21 Unit-Tests bestanden**.
 
 ---
 

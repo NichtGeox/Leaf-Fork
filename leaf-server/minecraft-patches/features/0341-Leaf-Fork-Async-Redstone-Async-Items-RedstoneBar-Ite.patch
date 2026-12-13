@@ -515,14 +515,17 @@ index 67c13021344c93049f218b9dd5a0fccba09be75d..fadd388bf4a0f28929c2ebea4e1f1717
      public boolean compassBar() {
          return this.compassBar;
 diff --git a/net/minecraft/world/entity/Entity.java b/net/minecraft/world/entity/Entity.java
-index 621006ced1b053c44ecc2187e03635bc188c58c3..fee2296098937c1f37f03b1f7e2323a385ccf10b 100644
+index 621006ced1b053c44ecc2187e03635bc188c58c3..0883f0495c670c7176638b8b945a548d0e5bf147 100644
 --- a/net/minecraft/world/entity/Entity.java
 +++ b/net/minecraft/world/entity/Entity.java
-@@ -1027,6 +1027,16 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
+@@ -1027,6 +1027,19 @@ public abstract class Entity implements SyncedDataHolder, DebugValueSource, Name
          this.lastKnownPosition = this.position();
      }
  
 +    protected void leaf$beginAsyncBaseTick() {
++        this.setOldPosAndRot();
++        this.tickCount++;
++        this.totalEntityAge++; // Paper - age-like counter for all entities
 +        this.computeSpeed();
 +        this.inBlockState = null;
 +        if (this.boardingCooldown > 0) {
@@ -536,7 +539,7 @@ index 621006ced1b053c44ecc2187e03635bc188c58c3..fee2296098937c1f37f03b1f7e2323a3
          this.setSharedFlag(FLAG_ONFIRE, this.visualFire.toBooleanOrElse(isOnFire)); // Paper - improve visual fire API
      }
 diff --git a/net/minecraft/world/entity/item/ItemEntity.java b/net/minecraft/world/entity/item/ItemEntity.java
-index 66120153a2f722f6e698ffda09e320e5f82d1dfc..1f8f9569de88bf029751d879436c41fa729b8c70 100644
+index 66120153a2f722f6e698ffda09e320e5f82d1dfc..cf860d61e5bdc5eca024c5f17df11d472dbfe167 100644
 --- a/net/minecraft/world/entity/item/ItemEntity.java
 +++ b/net/minecraft/world/entity/item/ItemEntity.java
 @@ -60,6 +60,7 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
@@ -547,7 +550,7 @@ index 66120153a2f722f6e698ffda09e320e5f82d1dfc..1f8f9569de88bf029751d879436c41fa
  
      public ItemEntity(EntityType<? extends ItemEntity> type, Level level) {
          super(type, level);
-@@ -274,11 +275,133 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
+@@ -274,11 +275,134 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
          }
      }
  
@@ -666,6 +669,7 @@ index 66120153a2f722f6e698ffda09e320e5f82d1dfc..1f8f9569de88bf029751d879436c41fa
 +        if (needsFluidSync || deltaSq > 0.01D) {
 +            this.needsSync = true;
 +        }
++        this.updateLastTick(); // Leaf - Rewrite entity despawn time
 +
 +        if (despawn && !this.level().isClientSide() && this.age >= this.despawnRate) {
 +            if (!org.dreeam.leaf.config.modules.async.AsyncItemConfig.fastEventSkip
@@ -682,7 +686,7 @@ index 66120153a2f722f6e698ffda09e320e5f82d1dfc..1f8f9569de88bf029751d879436c41fa
      private void tryToMerge(ItemEntity itemEntity) {
          ItemStack item = this.getItem();
          ItemStack item1 = itemEntity.getItem();
-@@ -315,8 +438,11 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
+@@ -315,8 +439,11 @@ public class ItemEntity extends Entity implements TraceableEntity, net.caffeinem
  
      private static void merge(ItemEntity destinationEntity, ItemStack destinationStack, ItemEntity originEntity, ItemStack originStack) {
          // CraftBukkit start

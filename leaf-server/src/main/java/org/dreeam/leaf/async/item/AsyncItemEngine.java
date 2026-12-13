@@ -53,8 +53,20 @@ public final class AsyncItemEngine {
         double z,
         ItemStack stack,
         @Nullable UUID target,
-        boolean mergable
+        boolean mergable,
+        boolean due
     ) {
+        public MergeCandidateInput(
+            int index,
+            double x,
+            double y,
+            double z,
+            ItemStack stack,
+            @Nullable UUID target,
+            boolean mergable
+        ) {
+            this(index, x, y, z, stack, target, mergable, mergable);
+        }
     }
 
     public static final class PendingItemResult {
@@ -198,8 +210,9 @@ public final class AsyncItemEngine {
                     || Mth.floor(item.getY()) != Mth.floor(py)
                     || Mth.floor(item.getZ()) != Mth.floor(pz);
                 int interval = movedBlock ? 2 : 40;
-                boolean dueForMerge = (item.tickCount % interval == 0) && item.isMergable();
-                mergeInputs.add(new MergeCandidateInput(i, px, py, pz, item.getItem(), item.target, dueForMerge));
+                boolean isMergable = item.isMergable();
+                boolean dueForMerge = isMergable && (((item.tickCount + 1) % interval) == 0);
+                mergeInputs.add(new MergeCandidateInput(i, px, py, pz, item.getItem(), item.target, isMergable, dueForMerge));
             }
             mergePartners = solveSpatialMerges(
                 executor,
@@ -253,19 +266,63 @@ public final class AsyncItemEngine {
         }
 
         if (mergePartners != null) {
+            final double radius = level.spigotConfig.itemMerge;
+            final boolean horizOnly = level.paperConfig().entities.behavior.onlyMergeItemsHorizontally;
+            final double vertRadius = horizOnly ? 0.0D : Math.max(0.0D, radius - 0.5D);
+            final double xReach = radius + 0.25D;
+            final double yReach = vertRadius + 0.25D;
+            final double zReach = radius + 0.25D;
+            final boolean fixThroughWalls = level.paperConfig().fixes.fixItemsMergingThroughWalls;
+            final int[] sinkRedirect = new int[count];
+            Arrays.fill(sinkRedirect, -1);
+
             for (int i = 0; i < count; i++) {
                 int targetIdx = mergePartners[i];
                 if (targetIdx < 0 || targetIdx == i) {
                     continue;
                 }
                 ItemEntity origin = eligible.get(i);
-                ItemEntity dest = eligible.get(targetIdx);
-                if (origin.isRemoved() || dest.isRemoved()) {
+                if (origin.isRemoved() || !origin.isMergable()) {
                     continue;
                 }
-                if (origin.isMergable() && dest.isMergable()) {
-                    origin.mergeWithTarget(dest);
+
+                int destIdx = targetIdx;
+                while (sinkRedirect[destIdx] >= 0 && sinkRedirect[destIdx] != destIdx) {
+                    destIdx = sinkRedirect[destIdx];
+                }
+                ItemEntity dest = eligible.get(destIdx);
+                if (dest == origin) {
+                    continue;
+                }
+
+                if (dest.isRemoved() || !dest.isMergable() || !ItemEntity.areMergable(dest.getItem(), origin.getItem())) {
+                    sinkRedirect[targetIdx] = i;
+                    if (destIdx != targetIdx) {
+                        sinkRedirect[destIdx] = i;
+                    }
+                    continue;
+                }
+
+                if (destIdx != targetIdx) {
+                    if (Math.abs(origin.getX() - dest.getX()) > xReach
+                        || Math.abs(origin.getY() - dest.getY()) > yReach
+                        || Math.abs(origin.getZ() - dest.getZ()) > zReach) {
+                        sinkRedirect[targetIdx] = i;
+                        continue;
+                    }
+                    if (fixThroughWalls && level.clipDirect(origin.position(), dest.position(), net.minecraft.world.phys.shapes.CollisionContext.empty()) == net.minecraft.world.phys.HitResult.Type.BLOCK) {
+                        sinkRedirect[targetIdx] = i;
+                        continue;
+                    }
+                }
+
+                int beforeOriginCount = origin.getItem().getCount();
+                int beforeDestCount = dest.getItem().getCount();
+                origin.mergeWithTarget(dest);
+                if (origin.isRemoved() || origin.getItem().getCount() != beforeOriginCount || dest.getItem().getCount() != beforeDestCount) {
                     mergesApplied++;
+                } else if (!dest.isMergable()) {
+                    sinkRedirect[targetIdx] = i;
                 }
             }
         }
@@ -787,6 +844,9 @@ public final class AsyncItemEngine {
                                 continue;
                             }
                             if (Math.abs(a.x() - b.x()) > xReach || Math.abs(a.y() - b.y()) > yReach || Math.abs(a.z() - b.z()) > zReach) {
+                                continue;
+                            }
+                            if (!a.due() && !b.due()) {
                                 continue;
                             }
                             if (!Objects.equals(a.target(), b.target()) || !ItemEntity.areMergable(a.stack(), b.stack())) {
