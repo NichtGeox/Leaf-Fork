@@ -697,7 +697,7 @@ index 66120153a2f722f6e698ffda09e320e5f82d1dfc..1f8f9569de88bf029751d879436c41fa
          // CraftBukkit end
          merge(destinationEntity, destinationStack, originStack);
 diff --git a/net/minecraft/world/level/Level.java b/net/minecraft/world/level/Level.java
-index d6e615b7639cfc2b6b6552d6963f8bb8c8c9fa65..2d8812371d7471b1ae8b3418daf2cc0a13214bab 100644
+index d6e615b7639cfc2b6b6552d6963f8bb8c8c9fa65..42f64d8539454ac5d69284ed90b531f41bd5f638 100644
 --- a/net/minecraft/world/level/Level.java
 +++ b/net/minecraft/world/level/Level.java
 @@ -926,7 +926,7 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
@@ -823,7 +823,25 @@ index d6e615b7639cfc2b6b6552d6963f8bb8c8c9fa65..2d8812371d7471b1ae8b3418daf2cc0a
      }
  
      @Override
-@@ -2094,6 +2148,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+@@ -1687,10 +1741,14 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
+         // Paper end - Perf: Optimize capturedTileEntities lookup
+         if (!this.isInValidBounds(pos)) {
+             return null;
++        } else if (!this.isClientSide() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread()) { // Paper - rewrite chunk system
++            if (org.dreeam.leaf.async.redstone.RedstoneThreadContext.isActiveFor(this)
++                && this.getChunkIfLoadedImmediately(pos.getX() >> 4, pos.getZ() >> 4) instanceof net.minecraft.world.level.chunk.LevelChunk loadedChunk) {
++                return loadedChunk.getBlockEntityReadOnly(pos);
++            }
++            return null;
+         } else {
+-            return !this.isClientSide() && !ca.spottedleaf.moonrise.common.util.TickThread.isTickThread() // Paper - rewrite chunk system
+-                ? null
+-                : this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE);
++            return this.getChunkAt(pos).getBlockEntity(pos, LevelChunk.EntityCreationType.IMMEDIATE);
+         }
+     }
+ 
+@@ -2094,6 +2152,10 @@ public abstract class Level implements LevelAccessor, AutoCloseable, ca.spottedl
  
      @Override
      public RandomSource getRandom() {
@@ -835,10 +853,54 @@ index d6e615b7639cfc2b6b6552d6963f8bb8c8c9fa65..2d8812371d7471b1ae8b3418daf2cc0a
      }
  
 diff --git a/net/minecraft/world/level/block/ComparatorBlock.java b/net/minecraft/world/level/block/ComparatorBlock.java
-index 7e87d56cd42f27c115b575b9acf2ce9ac0953af8..f4d668c9e1f5d5caf19c0f1c8271c29261c179d8 100644
+index 7e87d56cd42f27c115b575b9acf2ce9ac0953af8..c51609e2b7d64cfa6c30a7286af64bb9f21454d7 100644
 --- a/net/minecraft/world/level/block/ComparatorBlock.java
 +++ b/net/minecraft/world/level/block/ComparatorBlock.java
-@@ -168,14 +168,14 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+@@ -23,6 +23,7 @@ import net.minecraft.world.level.block.state.StateDefinition;
+ import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+ import net.minecraft.world.level.block.state.properties.ComparatorMode;
+ import net.minecraft.world.level.block.state.properties.EnumProperty;
++import net.minecraft.world.level.redstone.Orientation;
+ import net.minecraft.world.phys.AABB;
+ import net.minecraft.world.phys.BlockHitResult;
+ import net.minecraft.world.ticks.TickPriority;
+@@ -141,8 +142,35 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
+         }
+     }
+ 
++    @Override
++    protected void neighborChanged(BlockState state, Level level, BlockPos pos, Block neighborBlock, @Nullable Orientation orientation, boolean movedByPiston) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == level) {
++            final BlockPos deferredPos = pos.immutable();
++            ctx.deferAction(() -> {
++                BlockState currentState = level.getBlockState(deferredPos);
++                if (currentState.is(this)) {
++                    super.neighborChanged(currentState, level, deferredPos, neighborBlock, orientation, movedByPiston);
++                }
++            });
++            return;
++        }
++        super.neighborChanged(state, level, pos, neighborBlock, orientation, movedByPiston);
++    }
++
+     @Override
+     protected void checkTickOnNeighbor(Level level, BlockPos pos, BlockState state) {
++        org.dreeam.leaf.async.redstone.RedstoneThreadContext ctx = org.dreeam.leaf.async.redstone.RedstoneThreadContext.current();
++        if (ctx != null && ctx.level() == level) {
++            final BlockPos deferredPos = pos.immutable();
++            ctx.deferAction(() -> {
++                BlockState currentState = level.getBlockState(deferredPos);
++                if (currentState.is(this)) {
++                    this.checkTickOnNeighbor(level, deferredPos, currentState);
++                }
++            });
++            return;
++        }
+         if (!level.getBlockTicks().willTickThisTick(pos, this)) {
+             int i = this.calculateOutputSignal(level, pos, state);
+             BlockEntity blockEntity = level.getBlockEntity(pos);
+@@ -168,14 +196,14 @@ public class ComparatorBlock extends DiodeBlock implements EntityBlock {
              boolean poweredValue = state.getValue(POWERED);
              if (poweredValue && !shouldTurnOn) {
                  // CraftBukkit start
@@ -1154,7 +1216,7 @@ index b326d08dc75d01b35162cda95eda8b18b0feac39..61c3f27de824878611699d3abcf2fcf7
  
      protected void affectNeighborsAfterRemoval(BlockState state, ServerLevel level, BlockPos pos, boolean movedByPiston) {
 diff --git a/net/minecraft/world/level/chunk/LevelChunk.java b/net/minecraft/world/level/chunk/LevelChunk.java
-index 43b5506797a52fb954a60301d41d72591427abfe..13d89c589249f7e964c0fffef337fa3556b7620e 100644
+index 43b5506797a52fb954a60301d41d72591427abfe..7c0847c722887a0c5ac3b2c693ea7204539169df 100644
 --- a/net/minecraft/world/level/chunk/LevelChunk.java
 +++ b/net/minecraft/world/level/chunk/LevelChunk.java
 @@ -150,6 +150,9 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
@@ -1275,6 +1337,18 @@ index 43b5506797a52fb954a60301d41d72591427abfe..13d89c589249f7e964c0fffef337fa35
                          }
                      }
  
+@@ -548,6 +590,11 @@ public class LevelChunk extends ChunkAccess implements DebugValueSource, ca.spot
+         return this.getBlockEntity(pos, LevelChunk.EntityCreationType.CHECK);
+     }
+ 
++    public @Nullable BlockEntity getBlockEntityReadOnly(BlockPos pos) {
++        BlockEntity blockEntity = this.blockEntities.get(pos);
++        return blockEntity != null && !blockEntity.isRemoved() ? blockEntity : null;
++    }
++
+     public @Nullable BlockEntity getBlockEntity(BlockPos pos, LevelChunk.EntityCreationType creationType) {
+         // CraftBukkit start
+         BlockEntity blockEntity = this.level.capturedTileEntities.get(pos);
 diff --git a/net/minecraft/world/level/redstone/NeighborUpdater.java b/net/minecraft/world/level/redstone/NeighborUpdater.java
 index 7afbff76005062b4d0dee94c6d5fdb0ea6224de9..0e402656676489fbb7915a4ec2790650bf694110 100644
 --- a/net/minecraft/world/level/redstone/NeighborUpdater.java
@@ -1669,10 +1743,10 @@ index 3c3d4cd52db93b97a40321030a70ebc282c9636b..acc511a7d386659a921182b44805013c
  }
 diff --git a/org/purpurmc/purpur/task/ItemBarTask.java b/org/purpurmc/purpur/task/ItemBarTask.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd77cd3a8c7
+index 0000000000000000000000000000000000000000..fecb5abeb587da39e6b088bd0a1080e24e9d9b19
 --- /dev/null
 +++ b/org/purpurmc/purpur/task/ItemBarTask.java
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,130 @@
 +package org.purpurmc.purpur.task;
 +
 +import net.kyori.adventure.bossbar.BossBar;
@@ -1680,6 +1754,7 @@ index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd7
 +import net.kyori.adventure.text.minimessage.MiniMessage;
 +import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 +import org.bukkit.entity.Player;
++import org.dreeam.leaf.async.SlotRotatingPool;
 +import org.dreeam.leaf.async.item.AsyncItemExecutor;
 +import org.dreeam.leaf.config.modules.async.AsyncItemConfig;
 +import org.purpurmc.purpur.PurpurConfig;
@@ -1689,7 +1764,7 @@ index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd7
 +    private double usagePercent = 0.0D;
 +    private double maxPercent = 100.0D;
 +    private double mspt = 0.0D;
-+    private int activeThreads = 1;
++    private String threadsLabel = "1T";
 +    private int droppedEntities = 0;
 +    private int totalStackItems = 0;
 +    private String hotspotSummary = "Keine";
@@ -1721,7 +1796,7 @@ index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd7
 +            Placeholder.unparsed("max", String.format("%.0f%%", this.maxPercent)),
 +            Placeholder.component("mspt", getMSPTColor()),
 +            Placeholder.unparsed("where", this.hotspotSummary),
-+            Placeholder.unparsed("threads", AsyncItemConfig.enabled ? (this.activeThreads + "T") : "OFF")
++            Placeholder.unparsed("threads", AsyncItemConfig.enabled ? this.threadsLabel : "OFF")
 +        ));
 +    }
 +
@@ -1738,7 +1813,7 @@ index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd7
 +            this.usagePercent = stats.usagePercent();
 +            this.maxPercent = stats.maxPercent(true);
 +            this.mspt = stats.averageWallMspt();
-+            this.activeThreads = executor.parallelism();
++            this.threadsLabel = SlotRotatingPool.formatThreadsLabel(executor.parallelism(), executor.budgetThreads());
 +            this.droppedEntities = stats.lastDroppedEntities();
 +            this.totalStackItems = stats.lastTotalStackItems();
 +            this.hotspotSummary = stats.lastHotspotSummary();
@@ -1747,7 +1822,7 @@ index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd7
 +            this.usagePercent = seq.usagePercent();
 +            this.maxPercent = 100.0D;
 +            this.mspt = seq.averageWallMspt();
-+            this.activeThreads = 1;
++            this.threadsLabel = "1T";
 +            this.droppedEntities = seq.lastDroppedEntities();
 +            this.totalStackItems = seq.lastTotalStackItems();
 +            this.hotspotSummary = seq.lastHotspotSummary();
@@ -1804,10 +1879,10 @@ index 0000000000000000000000000000000000000000..fddcc747c0f13abf5bba2d829726bcd7
 +}
 diff --git a/org/purpurmc/purpur/task/RedstoneBarTask.java b/org/purpurmc/purpur/task/RedstoneBarTask.java
 new file mode 100644
-index 0000000000000000000000000000000000000000..893d97fa5529cac3c708210922c35a106750e12d
+index 0000000000000000000000000000000000000000..4c8ebf5817d6b5430d35f7ee079e880dbaf3a7f0
 --- /dev/null
 +++ b/org/purpurmc/purpur/task/RedstoneBarTask.java
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,119 @@
 +package org.purpurmc.purpur.task;
 +
 +import net.kyori.adventure.bossbar.BossBar;
@@ -1815,6 +1890,7 @@ index 0000000000000000000000000000000000000000..893d97fa5529cac3c708210922c35a10
 +import net.kyori.adventure.text.minimessage.MiniMessage;
 +import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 +import org.bukkit.entity.Player;
++import org.dreeam.leaf.async.SlotRotatingPool;
 +import org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor;
 +import org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig;
 +import org.purpurmc.purpur.PurpurConfig;
@@ -1824,7 +1900,7 @@ index 0000000000000000000000000000000000000000..893d97fa5529cac3c708210922c35a10
 +    private double usagePercent = 0.0D;
 +    private double maxPercent = 100.0D;
 +    private double mspt = 0.0D;
-+    private int activeThreads = 1;
++    private String threadsLabel = "1T";
 +    private double islands = 0.0D;
 +    private int tick = 0;
 +
@@ -1848,7 +1924,7 @@ index 0000000000000000000000000000000000000000..893d97fa5529cac3c708210922c35a10
 +            Placeholder.component("usage", getUsageColor()),
 +            Placeholder.unparsed("max", String.format("%.0f%%", this.maxPercent)),
 +            Placeholder.component("mspt", getMSPTColor()),
-+            Placeholder.unparsed("threads", AsyncRedstoneConfig.enabled ? (this.activeThreads + "T") : "OFF"),
++            Placeholder.unparsed("threads", AsyncRedstoneConfig.enabled ? this.threadsLabel : "OFF"),
 +            Placeholder.unparsed("islands", String.format("%.1f", this.islands))
 +        ));
 +    }
@@ -1866,14 +1942,14 @@ index 0000000000000000000000000000000000000000..893d97fa5529cac3c708210922c35a10
 +            this.usagePercent = stats.usagePercent();
 +            this.maxPercent = stats.maxPercent(true);
 +            this.mspt = stats.averageWallMspt();
-+            this.activeThreads = executor.parallelism();
++            this.threadsLabel = SlotRotatingPool.formatThreadsLabel(executor.parallelism(), executor.budgetThreads());
 +            this.islands = stats.averageIslands();
 +        } else {
 +            AsyncRedstoneExecutor.Stats seqStats = AsyncRedstoneExecutor.getSequentialFallbackStats();
 +            this.usagePercent = seqStats.usagePercent();
 +            this.maxPercent = 100.0D;
 +            this.mspt = seqStats.averageWallMspt();
-+            this.activeThreads = 1;
++            this.threadsLabel = "1T";
 +            this.islands = 0.0D;
 +        }
 +

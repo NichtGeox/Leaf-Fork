@@ -16,16 +16,18 @@
 
 ## ✨ Neue Features im Fork
 
-- **Balanced Multi-Thread Async Redstone (`ForkJoinPool` + Union-Find):**
-  Zerlegt unabhängige Redstone-Schaltkreise automatisch per Union-Find in isolierte Inseln und berechnet deren Signal-/Routing-Phase lastbalanciert auf bis zu `async-redstone.threads` Worker-Threads – ohne Cross-Circuit-Races.
+- **Balanced Multi-Thread Async Redstone (`ForkJoinPool` / `SlotRotatingPool` + Union-Find):**
+  Zerlegt unabhängige Redstone-Schaltkreise automatisch per Union-Find in isolierte Inseln und berechnet deren Signal-/Routing-Phase lastbalanciert auf bis zu `async.redstone.threads` Worker-Threads – ohne Cross-Circuit-Races. `ComparatorBlock` liest per Read-Only-Fast-Path sicher und schaltet deterministisch auf dem World-TickThread.
 - **Async Dropped Items (`ItemEntity`):**
-  Berechnet Item-Bewegung, Gravitation, Boden-/Wandkollisionen, Bubble-Column-/Soul-Sand-Auftrieb und $O(N)$-Spatial-Grid-Merging parallel auf einem dedizierten `ForkJoinPool`, mit Zero-Copy-Snapshot-Commit auf dem Main-Thread.
+  Berechnet Item-Bewegung, Gravitation, Boden-/Wandkollisionen, Bubble-Column-/Soul-Sand-Auftrieb und $O(N)$-Spatial-Grid-Merging parallel auf dem Worker-Pool, mit Zero-Copy-Snapshot-Commit auf dem Main-Thread.
+- **Slot-Rotating CPU-Balancing (`balance <pool> <budget>`):**
+  Erlaubt getrennte Pool- und Budget-Größen (z. B. `4` Worker-Threads mit `2` aktiven Budget-Slots = `~50%` Auslastung je Worker via Fair Least-Busy/Round-Robin-Rotation, ohne künstliche Pausen).
 - **Live-Telemetrie-Bars (`/redstonebar` & `/itembar`):**
-  Bossbars im Purpur-`/tpsbar`-Stil mit aktueller Worker-Auslastung (`0–400%+`), CPU-Last, Tick-Zeit sowie gedroppten Items und Hotspot-Welt/Koordinaten.
+  Bossbars im Purpur-`/tpsbar`-Stil mit aktueller Worker-Auslastung (`0–400%+` bzw. Budget wie `200%` & `4T@50%`), CPU-Last, Tick-Zeit sowie gedroppten Items und Hotspot-Welt/Koordinaten.
 - **Live-Konfiguration In-Game (`/leaf redstone` & `/leaf items`):**
-  Aktivieren/Deaktivieren und Thread-Skalierung im laufenden Betrieb ohne Server-Neustart.
+  Aktivieren/Deaktivieren, Thread-Skalierung, Budget-Balancing und `Pool-Share`-Auslastung im laufenden Betrieb ohne Server-Neustart.
 - **Automatisierte Tests:**
-  `AsyncRedstoneTestSuite` (14 Tests) und `AsyncItemTestSuite` (4 Tests) = **18/18 Unit-Tests bestanden**.
+  `AsyncRedstoneTestSuite` (16 Tests, inkl. `SlotRotatingPoolTest`) und `AsyncItemTestSuite` (4 Tests) = **20/20 Unit-Tests bestanden**.
 
 ---
 
@@ -37,8 +39,12 @@
 | `/itembar` | Toggle der Live-Bossbar für Async-Items, Item-Anzahl, CPU & Hotspot-Koordinaten |
 | `/leaf redstone async <true\|false>` | Async Redstone im laufenden Betrieb an-/ausschalten |
 | `/leaf redstone threads <count>` | Worker-Thread-Anzahl für Async Redstone live ändern |
+| `/leaf redstone budget <0\|1-pool>` | Aktive Concurrent-Budget-Slots auf dem Redstone-Pool begrenzen |
+| `/leaf redstone balance <pool> <budget>` | Pool- & Budget-Größe gemeinsam setzen (z. B. `balance 4 2` → `4T@50%`) |
 | `/leaf items async <true\|false>` | Async Dropped Items im laufenden Betrieb an-/ausschalten |
 | `/leaf items threads <count>` | Worker-Thread-Anzahl für Async Items live ändern |
+| `/leaf items budget <0\|1-pool>` | Aktive Concurrent-Budget-Slots auf dem Item-Pool begrenzen |
+| `/leaf items balance <pool> <budget>` | Pool- & Budget-Größe gemeinsam setzen (z. B. `balance 4 2` → `4T@50%`) |
 
 ---
 
@@ -53,7 +59,7 @@ Voraussetzung: **JDK 21+** (Windows / Linux / macOS).
 # 2. Mojmap Paperclip server.jar bauen
 ./gradlew createMojmapPaperclipJar
 
-# 3. Fork-Tests ausführen (18 Unit-Tests)
+# 3. Fork-Tests ausführen (20 Unit-Tests)
 ./gradlew :leaf-server:test \
   --tests org.dreeam.leaf.async.item.AsyncItemTestSuite \
   --tests org.dreeam.leaf.async.redstone.AsyncRedstoneTestSuite

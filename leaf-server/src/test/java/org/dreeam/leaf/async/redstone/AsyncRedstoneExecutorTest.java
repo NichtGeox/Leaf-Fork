@@ -284,5 +284,9 @@ public class AsyncRedstoneExecutorTest {
 
         assertFalse(RedstoneBlockClassifier.hasConstantCollisionShape(net.minecraft.world.level.block.Blocks.PISTON));
         assertFalse(RedstoneBlockClassifier.hasConstantCollisionShape(net.minecraft.world.level.block.Blocks.OAK_DOOR));
+
+        assertTrue(RedstoneBlockClassifier.isParallelSafeRedstoneBlock(net.minecraft.world.level.block.Blocks.REPEATER));
+        assertFalse(RedstoneBlockClassifier.isParallelSafeRedstoneBlock(net.minecraft.world.level.block.Blocks.COMPARATOR));
+        assertFalse(RedstoneBlockClassifier.isNeighborUpdateSafe(net.minecraft.world.level.block.Blocks.COMPARATOR));
     }
 }

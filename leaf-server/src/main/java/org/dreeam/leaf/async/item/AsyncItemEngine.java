@@ -37,7 +37,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.ForkJoinTask;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -163,32 +162,23 @@ public final class AsyncItemEngine {
         }
 
         final long parallelStart = System.nanoTime();
-        final int workerTarget = Math.min(executor.parallelism(), Math.max(1, count / 4));
+        final int workerTarget = executor.pool().recommendedShardTarget(count, 4);
         final int batchSize = Math.max(1, (count + workerTarget - 1) / workerTarget);
         final int shardCount = (count + batchSize - 1) / batchSize;
         final Thread[] threadsUsed = new Thread[shardCount];
         final AtomicLong workerBusyNanos = new AtomicLong();
 
-        @SuppressWarnings("unchecked")
-        ForkJoinTask<?>[] physicsTasks = new ForkJoinTask[shardCount];
-        for (int s = 0; s < shardCount; s++) {
-            final int shardIdx = s;
-            final int from = s * batchSize;
-            final int to = Math.min(count, from + batchSize);
-            physicsTasks[s] = executor.pool().submit(() -> {
-                long t0 = System.nanoTime();
-                threadsUsed[shardIdx] = Thread.currentThread();
-                WorkerCollisionScratch scratch = SCRATCH.get();
-                for (int i = from; i < to; i++) {
-                    computeSingleItem(level, eligible.get(i), results[i], scratch);
-                }
-                workerBusyNanos.addAndGet(System.nanoTime() - t0);
-            });
-        }
-
-        for (ForkJoinTask<?> task : physicsTasks) {
-            task.join();
-        }
+        executor.pool().invokeBatch(shardCount, shardIdx -> {
+            int from = shardIdx * batchSize;
+            int to = Math.min(count, from + batchSize);
+            long t0 = System.nanoTime();
+            threadsUsed[shardIdx] = Thread.currentThread();
+            WorkerCollisionScratch scratch = SCRATCH.get();
+            for (int i = from; i < to; i++) {
+                computeSingleItem(level, eligible.get(i), results[i], scratch);
+            }
+            workerBusyNanos.addAndGet(System.nanoTime() - t0);
+        });
 
         int[] mergePartners = null;
         if (AsyncItemConfig.parallelMerge && count >= 2) {
@@ -744,7 +734,7 @@ public final class AsyncItemEngine {
             grid.computeIfAbsent(cellKey, k -> new ArrayList<>(4)).add(item);
         }
 
-        final int shardTarget = Math.min(executor.parallelism(), Math.max(1, n / 8));
+        final int shardTarget = executor.pool().recommendedShardTarget(n, 8);
         if (shardTarget <= 1 || n < AsyncItemConfig.minItemsForParallel) {
             solveMergeRange(inputs, 0, n, grid, cellSize, xReach, yReach, zReach, fixThroughWalls, level, partners);
             return partners;
@@ -752,18 +742,11 @@ public final class AsyncItemEngine {
 
         final int batch = Math.max(1, (n + shardTarget - 1) / shardTarget);
         final int shards = (n + batch - 1) / batch;
-        @SuppressWarnings("unchecked")
-        ForkJoinTask<?>[] tasks = new ForkJoinTask[shards];
-        for (int s = 0; s < shards; s++) {
-            final int from = s * batch;
-            final int to = Math.min(n, from + batch);
-            tasks[s] = executor.pool().submit(() ->
-                solveMergeRange(inputs, from, to, grid, cellSize, xReach, yReach, zReach, fixThroughWalls, level, partners)
-            );
-        }
-        for (ForkJoinTask<?> task : tasks) {
-            task.join();
-        }
+        executor.pool().invokeBatch(shards, s -> {
+            int from = s * batch;
+            int to = Math.min(n, from + batch);
+            solveMergeRange(inputs, from, to, grid, cellSize, xReach, yReach, zReach, fixThroughWalls, level, partners);
+        });
         return partners;
     }
 

@@ -2,6 +2,7 @@ package org.dreeam.leaf.async.redstone;
 
 import net.minecraft.world.level.block.AirBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.ComparatorBlock;
 import net.minecraft.world.level.block.CopperBulbBlock;
 import net.minecraft.world.level.block.DaylightDetectorBlock;
 import net.minecraft.world.level.block.DiodeBlock;
@@ -34,7 +35,7 @@ public final class RedstoneBlockClassifier {
 
     public static boolean isParallelSafeRedstoneBlock(Block block) {
         return block instanceof RedStoneWireBlock
-            || block instanceof DiodeBlock
+            || (block instanceof DiodeBlock && !(block instanceof ComparatorBlock))
             || block instanceof RedstoneTorchBlock
             || block instanceof ObserverBlock
             || block instanceof RedstoneLampBlock

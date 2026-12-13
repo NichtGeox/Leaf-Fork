@@ -1,5 +1,6 @@
 package org.dreeam.leaf.config.modules.async;
 
+import org.dreeam.leaf.async.SlotRotatingPool;
 import org.dreeam.leaf.async.item.AsyncItemExecutor;
 import org.dreeam.leaf.config.ConfigModules;
 import org.dreeam.leaf.config.EnumConfigCategory;
@@ -13,6 +14,7 @@ public class AsyncItemConfig extends ConfigModules {
 
     public static boolean enabled = true;
     public static int threads = 0;
+    public static int budgetThreads = 0;
     public static int minItemsForParallel = 8;
     public static boolean parallelMerge = true;
     public static boolean fastEventSkip = true;
@@ -34,10 +36,13 @@ public class AsyncItemConfig extends ConfigModules {
     public static synchronized void ensureExecutor() {
         if (enabled && executor == null) {
             int resolvedThreads = resolveThreadCount(threads);
-            executor = new AsyncItemExecutor(resolvedThreads);
+            int resolvedBudget = SlotRotatingPool.resolveBudgetThreads(resolvedThreads, budgetThreads);
+            executor = new AsyncItemExecutor(resolvedThreads, resolvedBudget);
             LeafConfig.LOGGER.info(
-                "Using {} balanced threads for Async Items (minItems={}, parallelMerge={})",
+                "Using {} balanced threads for Async Items (budget={}, targetPerThread={}%, minItems={}, parallelMerge={})",
                 resolvedThreads,
+                resolvedBudget,
+                SlotRotatingPool.targetPercentPerThread(resolvedThreads, resolvedBudget),
                 minItemsForParallel,
                 parallelMerge
             );
@@ -60,17 +65,46 @@ public class AsyncItemConfig extends ConfigModules {
         if (requestedThreads < 0 || requestedThreads > max) {
             throw new IllegalArgumentException("Thread count must be between 0 (auto) and " + max);
         }
-        threads = requestedThreads;
+        int nextBudget = (budgetThreads > 0 && requestedThreads > 0 && budgetThreads >= requestedThreads) ? 0 : budgetThreads;
+        return setBalanceRuntime(requestedThreads, nextBudget);
+    }
+
+    public static synchronized int setBudgetRuntime(int requestedBudget) {
+        int resolvedThreads = resolveThreadCount(threads);
+        if (requestedBudget < 0 || requestedBudget > resolvedThreads) {
+            throw new IllegalArgumentException("Budget count must be between 0 (uncapped) and " + resolvedThreads);
+        }
+        return setBalanceRuntime(threads, requestedBudget);
+    }
+
+    public static synchronized int setBalanceRuntime(int requestedThreads, int requestedBudget) {
+        int max = Math.max(1, Runtime.getRuntime().availableProcessors());
+        if (requestedThreads < 0 || requestedThreads > max) {
+            throw new IllegalArgumentException("Thread count must be between 0 (auto) and " + max);
+        }
         int resolvedThreads = resolveThreadCount(requestedThreads);
+        if (requestedBudget < 0 || requestedBudget > resolvedThreads) {
+            throw new IllegalArgumentException("Budget count must be between 0 (uncapped) and " + resolvedThreads);
+        }
+        threads = requestedThreads;
+        budgetThreads = (requestedBudget >= resolvedThreads) ? 0 : requestedBudget;
+        int resolvedBudget = SlotRotatingPool.resolveBudgetThreads(resolvedThreads, budgetThreads);
         if (enabled) {
             AsyncItemExecutor old = executor;
-            executor = new AsyncItemExecutor(resolvedThreads);
+            executor = new AsyncItemExecutor(resolvedThreads, resolvedBudget);
             if (old != null) {
                 old.shutdown();
             }
-            LeafConfig.LOGGER.info("Switched Async Items to {} balanced thread(s) (config={})", resolvedThreads, requestedThreads);
+            LeafConfig.LOGGER.info(
+                "Switched Async Items to {} worker thread(s) with budget={} ({}%/thread, config={})",
+                resolvedThreads,
+                resolvedBudget,
+                SlotRotatingPool.targetPercentPerThread(resolvedThreads, resolvedBudget),
+                requestedThreads
+            );
         }
-        persistConfig(EnumConfigCategory.ASYNC.getBaseKeyName() + ".items.threads", requestedThreads);
+        persistConfig(EnumConfigCategory.ASYNC.getBaseKeyName() + ".items.threads", threads);
+        persistConfig(EnumConfigCategory.ASYNC.getBaseKeyName() + ".items.budget-threads", budgetThreads);
         return resolvedThreads;
     }
 
@@ -103,6 +137,7 @@ public class AsyncItemConfig extends ConfigModules {
 
         enabled = config.getBoolean(getBasePath() + ".enabled", enabled);
         threads = config.getInt(getBasePath() + ".threads", threads);
+        budgetThreads = Math.max(0, config.getInt(getBasePath() + ".budget-threads", budgetThreads));
         minItemsForParallel = Math.max(1, config.getInt(getBasePath() + ".min-items-for-parallel", minItemsForParallel));
         parallelMerge = config.getBoolean(getBasePath() + ".parallel-merge", parallelMerge);
         fastEventSkip = config.getBoolean(getBasePath() + ".fast-event-skip", fastEventSkip);

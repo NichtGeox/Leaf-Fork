@@ -1,5 +1,6 @@
 package org.dreeam.leaf.config.modules.async;
 
+import org.dreeam.leaf.async.SlotRotatingPool;
 import org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor;
 import org.dreeam.leaf.config.ConfigModules;
 import org.dreeam.leaf.config.EnumConfigCategory;
@@ -13,6 +14,7 @@ public class AsyncRedstoneConfig extends ConfigModules {
 
     public static boolean enabled = true;
     public static int threads = 0;
+    public static int budgetThreads = 0;
     public static int writeHaloChunks = 0;
     public static int minUpdatesForParallel = 8;
     public static boolean fastEventSkip = true;
@@ -36,10 +38,13 @@ public class AsyncRedstoneConfig extends ConfigModules {
     public static synchronized void ensureExecutor() {
         if (enabled && executor == null) {
             int resolvedThreads = resolveThreadCount(threads);
-            executor = new AsyncRedstoneExecutor(resolvedThreads);
+            int resolvedBudget = SlotRotatingPool.resolveBudgetThreads(resolvedThreads, budgetThreads);
+            executor = new AsyncRedstoneExecutor(resolvedThreads, resolvedBudget);
             LeafConfig.LOGGER.info(
-                "Using {} balanced threads for Async Redstone (halo={} chunks, minUpdates={}, alternateCurrentDefault={})",
+                "Using {} balanced threads for Async Redstone (budget={}, targetPerThread={}%, halo={} chunks, minUpdates={}, alternateCurrentDefault={})",
                 resolvedThreads,
+                resolvedBudget,
+                SlotRotatingPool.targetPercentPerThread(resolvedThreads, resolvedBudget),
                 writeHaloChunks,
                 minUpdatesForParallel,
                 defaultAlternateCurrent
@@ -63,17 +68,46 @@ public class AsyncRedstoneConfig extends ConfigModules {
         if (requestedThreads < 0 || requestedThreads > max) {
             throw new IllegalArgumentException("Thread count must be between 0 (auto) and " + max);
         }
-        threads = requestedThreads;
+        int nextBudget = (budgetThreads > 0 && requestedThreads > 0 && budgetThreads >= requestedThreads) ? 0 : budgetThreads;
+        return setBalanceRuntime(requestedThreads, nextBudget);
+    }
+
+    public static synchronized int setBudgetRuntime(int requestedBudget) {
+        int resolvedThreads = resolveThreadCount(threads);
+        if (requestedBudget < 0 || requestedBudget > resolvedThreads) {
+            throw new IllegalArgumentException("Budget count must be between 0 (uncapped) and " + resolvedThreads);
+        }
+        return setBalanceRuntime(threads, requestedBudget);
+    }
+
+    public static synchronized int setBalanceRuntime(int requestedThreads, int requestedBudget) {
+        int max = Math.max(1, Runtime.getRuntime().availableProcessors());
+        if (requestedThreads < 0 || requestedThreads > max) {
+            throw new IllegalArgumentException("Thread count must be between 0 (auto) and " + max);
+        }
         int resolvedThreads = resolveThreadCount(requestedThreads);
+        if (requestedBudget < 0 || requestedBudget > resolvedThreads) {
+            throw new IllegalArgumentException("Budget count must be between 0 (uncapped) and " + resolvedThreads);
+        }
+        threads = requestedThreads;
+        budgetThreads = (requestedBudget >= resolvedThreads) ? 0 : requestedBudget;
+        int resolvedBudget = SlotRotatingPool.resolveBudgetThreads(resolvedThreads, budgetThreads);
         if (enabled) {
             AsyncRedstoneExecutor old = executor;
-            executor = new AsyncRedstoneExecutor(resolvedThreads);
+            executor = new AsyncRedstoneExecutor(resolvedThreads, resolvedBudget);
             if (old != null) {
                 old.shutdown();
             }
-            LeafConfig.LOGGER.info("Switched Async Redstone to {} balanced thread(s) (config={})", resolvedThreads, requestedThreads);
+            LeafConfig.LOGGER.info(
+                "Switched Async Redstone to {} worker thread(s) with budget={} ({}%/thread, config={})",
+                resolvedThreads,
+                resolvedBudget,
+                SlotRotatingPool.targetPercentPerThread(resolvedThreads, resolvedBudget),
+                requestedThreads
+            );
         }
-        persistConfig(EnumConfigCategory.ASYNC.getBaseKeyName() + ".redstone.threads", requestedThreads);
+        persistConfig(EnumConfigCategory.ASYNC.getBaseKeyName() + ".redstone.threads", threads);
+        persistConfig(EnumConfigCategory.ASYNC.getBaseKeyName() + ".redstone.budget-threads", budgetThreads);
         return resolvedThreads;
     }
 
@@ -107,6 +141,7 @@ public class AsyncRedstoneConfig extends ConfigModules {
 
         enabled = config.getBoolean(getBasePath() + ".enabled", enabled);
         threads = config.getInt(getBasePath() + ".threads", threads);
+        budgetThreads = Math.max(0, config.getInt(getBasePath() + ".budget-threads", budgetThreads));
         writeHaloChunks = Math.max(0, config.getInt(getBasePath() + ".write-halo-chunks", writeHaloChunks));
         minUpdatesForParallel = Math.max(1, config.getInt(getBasePath() + ".min-updates-for-parallel", minUpdatesForParallel));
         fastEventSkip = config.getBoolean(getBasePath() + ".fast-event-skip", fastEventSkip);

@@ -1,19 +1,16 @@
 package org.dreeam.leaf.command.subcommands;
 
-import io.papermc.paper.command.CommandUtil;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
-import net.minecraft.server.MinecraftServer;
 import org.bukkit.command.CommandSender;
-import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.permissions.PermissionDefault;
+import org.dreeam.leaf.async.SlotRotatingPool;
 import org.dreeam.leaf.async.redstone.AsyncRedstoneExecutor;
+import org.dreeam.leaf.command.AsyncCommandHelper;
 import org.dreeam.leaf.command.LeafCommand;
 import org.dreeam.leaf.command.PermissionedLeafSubcommand;
 import org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig;
 
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -39,12 +36,12 @@ public final class RedstoneCommand extends PermissionedLeafSubcommand {
                 sender.sendMessage(Component.text("Usage: /leaf redstone async <true|false>", NamedTextColor.RED));
                 return true;
             }
-            Boolean parsed = parseBooleanArg(args[1]);
+            Boolean parsed = AsyncCommandHelper.parseBooleanArg(args[1]);
             if (parsed == null) {
                 sender.sendMessage(Component.text("Ungueltiger Wert '" + args[1] + "'. Nutze true oder false.", NamedTextColor.RED));
                 return true;
             }
-            runOnMainThread(sender, () -> {
+            AsyncCommandHelper.runOnMainThread(sender, () -> {
                 boolean active = AsyncRedstoneConfig.setEnabledRuntime(parsed);
                 int threads = AsyncRedstoneConfig.resolveThreadCount(AsyncRedstoneConfig.threads);
                 sender.sendMessage(Component.text(
@@ -58,35 +55,20 @@ public final class RedstoneCommand extends PermissionedLeafSubcommand {
         }
 
         if (action.equals("threads") || action.equals("treads")) {
-            int max = Math.max(1, Runtime.getRuntime().availableProcessors());
-            if (args.length < 2) {
-                sender.sendMessage(Component.text("Usage: /leaf redstone threads <1-" + max + " | 0=auto>", NamedTextColor.RED));
-                return true;
-            }
-            int requested;
-            try {
-                requested = Integer.parseInt(args[1]);
-            } catch (NumberFormatException ex) {
-                sender.sendMessage(Component.text("Ungueltige Thread-Zahl '" + args[1] + "'. Erlaubt: 1-" + max + " (oder 0 = Auto).", NamedTextColor.RED));
-                return true;
-            }
-            if (requested < 0 || requested > max) {
-                sender.sendMessage(Component.text("Thread-Zahl muss zwischen 0 (Auto) und " + max + " liegen (z.B. 1-4).", NamedTextColor.RED));
-                return true;
-            }
-            runOnMainThread(sender, () -> {
-                int resolved = AsyncRedstoneConfig.setThreadsRuntime(requested);
-                String mode = requested == 0 ? "Auto (alle Kerne)" : String.valueOf(resolved);
-                sender.sendMessage(Component.text(
-                    "Async Redstone Threads gesetzt auf: " + mode + " (" + resolved + " aktive Worker, gespeichert in leaf-global.yml).",
-                    NamedTextColor.GREEN
-                ));
-            });
-            return true;
+            return AsyncCommandHelper.handleThreadsCommand(sender, "Async Redstone", args, AsyncRedstoneConfig::setThreadsRuntime);
+        }
+
+        if (action.equals("budget")) {
+            int pool = AsyncRedstoneConfig.resolveThreadCount(AsyncRedstoneConfig.threads);
+            return AsyncCommandHelper.handleBudgetCommand(sender, "Async Redstone", args, pool, AsyncRedstoneConfig::setBudgetRuntime);
+        }
+
+        if (action.equals("balance")) {
+            return AsyncCommandHelper.handleBalanceCommand(sender, "Async Redstone", args, AsyncRedstoneConfig::setBalanceRuntime);
         }
 
         sender.sendMessage(Component.text(
-            "Usage: /leaf redstone [async <true|false> | threads <1-" + Runtime.getRuntime().availableProcessors() + "|0>]",
+            "Usage: /leaf redstone [async <true|false> | threads <1-" + AsyncCommandHelper.maxProcessors() + "|0> | budget <0|1-pool> | balance <pool> <budget>]",
             NamedTextColor.RED
         ));
         return true;
@@ -94,28 +76,7 @@ public final class RedstoneCommand extends PermissionedLeafSubcommand {
 
     @Override
     public List<String> tabComplete(final CommandSender sender, final String subCommand, final String[] args) {
-        if (args.length == 1) {
-            return CommandUtil.getListMatchingLast(sender, args, List.of("async", "threads"));
-        }
-        if (args.length == 2) {
-            String first = args[0].toLowerCase(Locale.ROOT);
-            if (first.equals("async")) {
-                return CommandUtil.getListMatchingLast(sender, args, List.of("true", "false"));
-            }
-            if (first.equals("threads") || first.equals("treads")) {
-                int max = Math.max(1, Runtime.getRuntime().availableProcessors());
-                List<String> suggestions = new ArrayList<>();
-                for (int i = 1; i <= Math.min(4, max); i++) {
-                    suggestions.add(String.valueOf(i));
-                }
-                if (max > 4) {
-                    suggestions.add(String.valueOf(max));
-                }
-                suggestions.add("0");
-                return CommandUtil.getListMatchingLast(sender, args, suggestions);
-            }
-        }
-        return Collections.emptyList();
+        return AsyncCommandHelper.tabComplete(sender, args, AsyncRedstoneConfig.resolveThreadCount(AsyncRedstoneConfig.threads));
     }
 
     private static void showStats(CommandSender sender) {
@@ -132,14 +93,17 @@ public final class RedstoneCommand extends PermissionedLeafSubcommand {
         sender.sendMessage(Component.text("=== Leaf Async Redstone ===", NamedTextColor.GOLD));
         sender.sendMessage(Component.text(
             String.format(
-                "Workers: %d threads (config=%d) | Halo: %d chunk(s) | Threshold: %d updates | AlternateCurrent Default: %s",
-                executor.parallelism(),
-                AsyncRedstoneConfig.threads,
+                "Workers: %s | Halo: %d chunk(s) | Threshold: %d updates | AlternateCurrent Default: %s",
+                AsyncCommandHelper.formatWorkersHeader(executor.parallelism(), executor.budgetThreads(), AsyncRedstoneConfig.threads),
                 AsyncRedstoneConfig.writeHaloChunks,
                 AsyncRedstoneConfig.minUpdatesForParallel,
                 AsyncRedstoneConfig.defaultAlternateCurrent
             ),
             NamedTextColor.GREEN
+        ));
+        sender.sendMessage(Component.text(
+            "Pool-Share: " + SlotRotatingPool.formatWorkerDistribution(executor.workerBusySnapshot()),
+            NamedTextColor.AQUA
         ));
         sender.sendMessage(Component.text(
             String.format(
@@ -164,27 +128,8 @@ public final class RedstoneCommand extends PermissionedLeafSubcommand {
             NamedTextColor.YELLOW
         ));
         sender.sendMessage(Component.text(
-            "Befehle: /leaf redstone async <true|false> | /leaf redstone threads <1-" + Runtime.getRuntime().availableProcessors() + "|0>",
+            "Befehle: /leaf redstone async <true|false> | threads <1-" + AsyncCommandHelper.maxProcessors() + "|0> | balance <pool> <budget> | /redstonebar",
             NamedTextColor.GRAY
         ));
-    }
-
-    private static Boolean parseBooleanArg(String raw) {
-        return switch (raw.toLowerCase(Locale.ROOT)) {
-            case "true", "on", "1", "an", "yes" -> Boolean.TRUE;
-            case "false", "off", "0", "aus", "no" -> Boolean.FALSE;
-            default -> null;
-        };
-    }
-
-    private static void runOnMainThread(CommandSender sender, Runnable action) {
-        if (sender.getServer() instanceof CraftServer craftServer) {
-            MinecraftServer mc = craftServer.getServer();
-            if (!mc.isSameThread()) {
-                mc.execute(action);
-                return;
-            }
-        }
-        action.run();
     }
 }

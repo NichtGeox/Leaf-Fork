@@ -2,13 +2,10 @@ package org.dreeam.leaf.async.item;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.dreeam.leaf.async.SlotRotatingPool;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.ForkJoinWorkerThread;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -26,6 +23,7 @@ public final class AsyncItemExecutor {
         private static final double TICK_BUDGET_NANOS = 50_000_000.0D;
 
         private final int parallelism;
+        private final int budgetThreads;
         private final AtomicLong totalTicks = new AtomicLong();
         private final AtomicLong totalParallelTicks = new AtomicLong();
         private final AtomicLong totalItemsProcessed = new AtomicLong();
@@ -53,7 +51,12 @@ public final class AsyncItemExecutor {
         private long pendingWallNanos = 0L;
 
         public Stats(int parallelism) {
+            this(parallelism, parallelism);
+        }
+
+        public Stats(int parallelism, int budgetThreads) {
             this.parallelism = Math.max(1, parallelism);
+            this.budgetThreads = SlotRotatingPool.resolveBudgetThreads(this.parallelism, budgetThreads);
         }
 
         public synchronized void recordTickSample(
@@ -175,8 +178,11 @@ public final class AsyncItemExecutor {
         }
 
         public double maxPercent(boolean asyncEnabled) {
-            return (asyncEnabled ? this.parallelism : 1) * 100.0D;
+            return (asyncEnabled ? this.budgetThreads : 1) * 100.0D;
         }
+
+        public int poolThreads() { return this.parallelism; }
+        public int budgetThreads() { return this.budgetThreads; }
 
         public int lastDroppedEntities() { return this.lastDroppedEntities; }
         public int lastTotalStackItems() { return this.lastTotalStackItems; }
@@ -227,49 +233,47 @@ public final class AsyncItemExecutor {
     }
 
     private final int parallelism;
-    private final ForkJoinPool pool;
+    private final int budgetThreads;
+    private final SlotRotatingPool pool;
     private final Stats stats;
 
     public AsyncItemExecutor(int threads) {
+        this(threads, 0);
+    }
+
+    public AsyncItemExecutor(int threads, int budgetThreads) {
         this.parallelism = Math.max(1, threads);
-        this.stats = new Stats(this.parallelism);
-        AtomicInteger threadId = new AtomicInteger(1);
-        ForkJoinPool.ForkJoinWorkerThreadFactory factory = p -> {
-            ForkJoinWorkerThread worker = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(p);
-            worker.setName("Leaf Async Item Thread - #" + threadId.getAndIncrement());
-            worker.setDaemon(true);
-            return worker;
-        };
-        this.pool = new ForkJoinPool(
-            this.parallelism,
-            factory,
-            (t, e) -> LOGGER.error("Uncaught exception in item worker {}", t.getName(), e),
-            false
-        );
+        this.budgetThreads = SlotRotatingPool.resolveBudgetThreads(this.parallelism, budgetThreads);
+        this.stats = new Stats(this.parallelism, this.budgetThreads);
+        this.pool = new SlotRotatingPool(this.parallelism, this.budgetThreads, "Leaf Async Item Thread - #", LOGGER);
     }
 
     public int parallelism() {
         return this.parallelism;
     }
 
+    public int budgetThreads() {
+        return this.budgetThreads;
+    }
+
+    public boolean isSlotRotating() {
+        return this.pool.isSlotRotating();
+    }
+
+    public long[] workerBusySnapshot() {
+        return this.pool.workerBusySnapshot();
+    }
+
     public Stats getStats() {
         return this.stats;
     }
 
-    public ForkJoinPool pool() {
+    public SlotRotatingPool pool() {
         return this.pool;
     }
 
     public void shutdown() {
         this.pool.shutdown();
-        try {
-            if (!this.pool.awaitTermination(10L, TimeUnit.SECONDS)) {
-                this.pool.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            this.pool.shutdownNow();
-            Thread.currentThread().interrupt();
-        }
     }
 
     public void shutdownNow() {

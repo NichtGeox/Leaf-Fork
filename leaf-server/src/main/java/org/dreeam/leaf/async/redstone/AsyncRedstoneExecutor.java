@@ -3,15 +3,12 @@ package org.dreeam.leaf.async.redstone;
 import net.minecraft.server.level.ServerLevel;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.dreeam.leaf.async.SlotRotatingPool;
 import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.List;
-import java.util.concurrent.ForkJoinPool;
-import java.util.concurrent.ForkJoinTask;
-import java.util.concurrent.ForkJoinWorkerThread;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
@@ -33,6 +30,7 @@ public final class AsyncRedstoneExecutor {
         private static final double TICK_BUDGET_NANOS = 50_000_000.0D;
 
         private final int parallelism;
+        private final int budgetThreads;
         private final AtomicLong totalTicks = new AtomicLong();
         private final AtomicLong totalParallelTicks = new AtomicLong();
         private final AtomicLong totalIslandsExecuted = new AtomicLong();
@@ -54,7 +52,12 @@ public final class AsyncRedstoneExecutor {
         private long sumIslands = 0L;
 
         public Stats(int parallelism) {
+            this(parallelism, parallelism);
+        }
+
+        public Stats(int parallelism, int budgetThreads) {
             this.parallelism = Math.max(1, parallelism);
+            this.budgetThreads = SlotRotatingPool.resolveBudgetThreads(this.parallelism, budgetThreads);
         }
 
         public synchronized void recordTickSample(long workerBusyNanos, long wallNanos, int islands) {
@@ -91,8 +94,11 @@ public final class AsyncRedstoneExecutor {
         }
 
         public double maxPercent(boolean asyncEnabled) {
-            return (asyncEnabled ? this.parallelism : 1) * 100.0D;
+            return (asyncEnabled ? this.budgetThreads : 1) * 100.0D;
         }
+
+        public int poolThreads() { return this.parallelism; }
+        public int budgetThreads() { return this.budgetThreads; }
 
         public long totalTicks() { return this.totalTicks.get(); }
         public long totalParallelTicks() { return this.totalParallelTicks.get(); }
@@ -118,26 +124,20 @@ public final class AsyncRedstoneExecutor {
     }
 
     private final int parallelism;
-    private final ForkJoinPool pool;
+    private final int budgetThreads;
+    private final SlotRotatingPool pool;
     private final Stats stats;
     private final ArrayDeque<RedstoneThreadContext> contextPool = new ArrayDeque<>(64);
 
     public AsyncRedstoneExecutor(int threads) {
+        this(threads, 0);
+    }
+
+    public AsyncRedstoneExecutor(int threads, int budgetThreads) {
         this.parallelism = Math.max(1, threads);
-        this.stats = new Stats(this.parallelism);
-        AtomicInteger threadId = new AtomicInteger(1);
-        ForkJoinPool.ForkJoinWorkerThreadFactory factory = pool -> {
-            ForkJoinWorkerThread worker = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool);
-            worker.setName("Leaf Async Redstone Thread - #" + threadId.getAndIncrement());
-            worker.setDaemon(true);
-            return worker;
-        };
-        this.pool = new ForkJoinPool(
-            this.parallelism,
-            factory,
-            (t, e) -> LOGGER.error("Uncaught exception in redstone worker {}", t.getName(), e),
-            false
-        );
+        this.budgetThreads = SlotRotatingPool.resolveBudgetThreads(this.parallelism, budgetThreads);
+        this.stats = new Stats(this.parallelism, this.budgetThreads);
+        this.pool = new SlotRotatingPool(this.parallelism, this.budgetThreads, "Leaf Async Redstone Thread - #", LOGGER);
     }
 
     private RedstoneThreadContext borrowContext() {
@@ -160,6 +160,18 @@ public final class AsyncRedstoneExecutor {
 
     public int parallelism() {
         return this.parallelism;
+    }
+
+    public int budgetThreads() {
+        return this.budgetThreads;
+    }
+
+    public boolean isSlotRotating() {
+        return this.pool.isSlotRotating();
+    }
+
+    public long[] workerBusySnapshot() {
+        return this.pool.workerBusySnapshot();
     }
 
     public Stats getStats() {
@@ -228,37 +240,34 @@ public final class AsyncRedstoneExecutor {
         Thread[] workerThreads = new Thread[islandCount];
         AtomicLong workerBusyNanos = new AtomicLong();
 
-        @SuppressWarnings("unchecked")
-        ForkJoinTask<?>[] tasks = new ForkJoinTask[islandCount];
         try {
             for (int i = 0; i < islandCount; i++) {
-                final int idx = i;
-                final RedstoneIsland island = islands.get(i);
-                final RedstoneThreadContext pooledCtx = borrowContext();
-                contexts[idx] = pooledCtx;
-                this.stats.totalUpdatesProcessed.addAndGet(island.estimatedWeight());
-                tasks[i] = this.pool.submit(() -> {
-                    long taskStart = System.nanoTime();
-                    workerThreads[idx] = Thread.currentThread();
-                    RedstoneThreadContext prev = RedstoneThreadContext.enter(pooledCtx, level, island);
-                    try {
-                        workerTask.run(island, pooledCtx);
-                    } catch (Throwable t) {
-                        failures[idx] = t;
-                    } finally {
-                        RedstoneThreadContext.exit(prev);
-                        workerBusyNanos.addAndGet(System.nanoTime() - taskStart);
-                    }
-                });
+                RedstoneThreadContext pooledCtx = borrowContext();
+                contexts[i] = pooledCtx;
+                this.stats.totalUpdatesProcessed.addAndGet(islands.get(i).estimatedWeight());
             }
+
+            SlotRotatingPool.BatchHandle handle = this.pool.submitBatch(islandCount, idx -> {
+                RedstoneIsland island = islands.get(idx);
+                RedstoneThreadContext pooledCtx = contexts[idx];
+                long taskStart = System.nanoTime();
+                workerThreads[idx] = Thread.currentThread();
+                RedstoneThreadContext prev = RedstoneThreadContext.enter(pooledCtx, level, island);
+                try {
+                    workerTask.run(island, pooledCtx);
+                } catch (Throwable t) {
+                    failures[idx] = t;
+                } finally {
+                    RedstoneThreadContext.exit(prev);
+                    workerBusyNanos.addAndGet(System.nanoTime() - taskStart);
+                }
+            });
 
             if (mainThreadConcurrentWork != null) {
                 mainThreadConcurrentWork.run();
             }
 
-            for (ForkJoinTask<?> task : tasks) {
-                task.join();
-            }
+            handle.await();
             long parallelEnd = System.nanoTime();
 
             long mergeStart = System.nanoTime();
@@ -310,20 +319,12 @@ public final class AsyncRedstoneExecutor {
         return count;
     }
 
-    public ForkJoinPool pool() {
+    public SlotRotatingPool pool() {
         return this.pool;
     }
 
     public void shutdown() {
         this.pool.shutdown();
-        try {
-            if (!this.pool.awaitTermination(10L, TimeUnit.SECONDS)) {
-                this.pool.shutdownNow();
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            this.pool.shutdownNow();
-        }
     }
 
     public void shutdownNow() {
