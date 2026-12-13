@@ -1,156 +1,83 @@
-<img src="public/image/leaf_banner.png" alt="Leaf">
 <div align="center">
 
-[![Download](https://img.shields.io/badge/releases-blue?label=download&style=for-the-badge&colorA=19201a&colorB=298046)](https://www.leafmc.one/download)⠀
-[![Github Actions Build](https://img.shields.io/github/actions/workflow/status/Winds-Studio/Leaf/build-12111.yml?&style=for-the-badge&colorA=19201a&colorB=298046)](https://github.com/Winds-Studio/Leaf/actions)⠀
-[![Discord](https://img.shields.io/discord/1145991395388162119?label=discord&style=for-the-badge&colorA=19201a&colorB=298046)](https://discord.gg/gfgAwdSEuM)
-[![Docs](https://img.shields.io/badge/leafmc.one/docs/-blue?label=docs&style=for-the-badge&colorA=19201a&colorB=298046)](https://www.leafmc.one/docs/getting-started)
+# Leaf-Fork (`1.21.11`)
 
-**Leaf** is a [Paper](https://papermc.io/) fork designed to be customizable and high-performance.
+**Inoffizieller Performance-Fork von [Winds-Studio/Leaf](https://github.com/Winds-Studio/Leaf) mit Balanced Multi-Thread Async Redstone, Async Dropped Items & Live-Telemetrie-Bars**
+
+[![License: GPL-3.0](https://img.shields.io/badge/Binary_License-GPL--3.0--only-blue.svg)](licenses/GPL-3.0.txt)
+[![Patches: MIT](https://img.shields.io/badge/Fork_Patches-MIT-green.svg)](licenses/MIT.txt)
+[![Minecraft Version](https://img.shields.io/badge/Minecraft-1.21.11-brightgreen.svg)](https://github.com/NichtGeox/Leaf-Fork/releases)
+
 </div>
 
-> [!WARNING]
-> Leaf is a performance-oriented fork. Make sure to take backups **before** switching to it. Everyone is welcome to contribute optimizations or report issues to help us improve.
+> **⚠️ Hinweis (Inoffizieller Fork):** Dies ist ein unabhängiger Fork von [Winds-Studio/Leaf](https://github.com/Winds-Studio/Leaf) (Branch `ver/1.21.11`). Bitte melde Probleme zu den Async-Redstone-/Async-Item-Features ausschließlich hier im [Leaf-Fork Issue Tracker](https://github.com/NichtGeox/Leaf-Fork/issues), nicht beim Upstream-Leaf-Team.
 
-**English** | [中文](public/readme/README_CN.md)
+---
 
-## 🍃 Features
-- **Based on [Paper](https://papermc.io/)** for generic performance and flexible API
-- **Async** pathfinding, mob spawning and entity tracker
-- **Various optimizations** blending from [other forks](#-credits) and our own
-- **Fully compatible** with Spigot and Paper plugins
-- **Latest dependencies**, keeping all dependencies up-to-date
-- **Allows all characters in usernames**, including Chinese and other characters
-- **Fixes** some Minecraft bugs
-- **Mod Protocols** support
-- **More customized** relying on features of [Purpur](https://github.com/PurpurMC/Purpur)
-- **Linear region file format**, to save disk space
-- **Maintenance friendly**, integrating with [Sentry](https://sentry.io/welcome/) of [Pufferfish](https://github.com/pufferfish-gg/Pufferfish) to easily track all errors coming from your server in extreme detail
-- And more...
+## ✨ Neue Features im Fork
 
-## 📈 bStats
-[![bStats Graph Data](https://bstats.org/signatures/server-implementation/Leaf.svg)](https://bstats.org/plugin/server-implementation/Leaf)
+- **Balanced Multi-Thread Async Redstone (`ForkJoinPool` + Union-Find):**
+  Zerlegt unabhängige Redstone-Schaltkreise automatisch per Union-Find in isolierte Inseln und berechnet deren Signal-/Routing-Phase lastbalanciert auf bis zu `async-redstone.threads` Worker-Threads – ohne Cross-Circuit-Races.
+- **Async Dropped Items (`ItemEntity`):**
+  Berechnet Item-Bewegung, Gravitation, Boden-/Wandkollisionen, Bubble-Column-/Soul-Sand-Auftrieb und $O(N)$-Spatial-Grid-Merging parallel auf einem dedizierten `ForkJoinPool`, mit Zero-Copy-Snapshot-Commit auf dem Main-Thread.
+- **Live-Telemetrie-Bars (`/redstonebar` & `/itembar`):**
+  Bossbars im Purpur-`/tpsbar`-Stil mit aktueller Worker-Auslastung (`0–400%+`), CPU-Last, Tick-Zeit sowie gedroppten Items und Hotspot-Welt/Koordinaten.
+- **Live-Konfiguration In-Game (`/leaf redstone` & `/leaf items`):**
+  Aktivieren/Deaktivieren und Thread-Skalierung im laufenden Betrieb ohne Server-Neustart.
+- **Automatisierte Tests:**
+  `AsyncRedstoneTestSuite` (14 Tests) und `AsyncItemTestSuite` (4 Tests) = **18/18 Unit-Tests bestanden**.
 
-## 📫 Contact
-- Discord: [`https://discord.com/invite/gfgAwdSEuM`](https://discord.com/invite/gfgAwdSEuM)
-- QQ Group: `619278377`
+---
 
-## 📫 Donation
-If you love our work, feel free to donate via our [Open Collective](https://opencollective.com/Winds-Studio) or [Dreeam's AFDIAN](https://afdian.com/a/Dreeam) :)
+## ⌨️ Commands
 
-## 📥 Download
-Download Leaf from our [Website](https://www.leafmc.one/download) or get latest build in [GitHub Releases](https://github.com/Winds-Studio/Leaf/releases)
+| Command | Beschreibung |
+| :--- | :--- |
+| `/redstonebar` | Toggle der Live-Bossbar für Async-Redstone-Last, CPU & Thread-Auslastung |
+| `/itembar` | Toggle der Live-Bossbar für Async-Items, Item-Anzahl, CPU & Hotspot-Koordinaten |
+| `/leaf redstone async <true\|false>` | Async Redstone im laufenden Betrieb an-/ausschalten |
+| `/leaf redstone threads <count>` | Worker-Thread-Anzahl für Async Redstone live ändern |
+| `/leaf items async <true\|false>` | Async Dropped Items im laufenden Betrieb an-/ausschalten |
+| `/leaf items threads <count>` | Worker-Thread-Anzahl für Async Items live ändern |
 
-## 📄 Documentation
-Documentation about how to use/configure Leaf: [Leaf Docs](https://www.leafmc.one/docs/getting-started)
+---
 
-## 📦 Building
-Building a Paperclip JAR for distribution:
+## 🛠️ Aus dem Quellcode bauen & testen
+
+Voraussetzung: **JDK 21+** (Windows / Linux / macOS).
+
 ```bash
-./gradlew applyAllPatches && ./gradlew createMojmapPaperclipJar
+# 1. Patches anwenden
+./gradlew applyAllPatches
+
+# 2. Mojmap Paperclip server.jar bauen
+./gradlew createMojmapPaperclipJar
+
+# 3. Fork-Tests ausführen (18 Unit-Tests)
+./gradlew :leaf-server:test \
+  --tests org.dreeam.leaf.async.item.AsyncItemTestSuite \
+  --tests org.dreeam.leaf.async.redstone.AsyncRedstoneTestSuite
 ```
 
+Das fertige Binary liegt anschließend unter `leaf-server/build/libs/leaf-paperclip-1.21.11-R0.1-SNAPSHOT-mojmap.jar`.
 
-## 📦 API
-<details>
-<summary>Click to expand</summary>
+---
 
-### Maven
-```xml
-<repository>
-    <id>leafmc</id>
-    <url>https://maven.leafmc.one/snapshots/</url>
-</repository>
-```
-```xml
-<dependency>
-    <groupId>cn.dreeam.leaf</groupId>
-    <artifactId>leaf-api</artifactId>
-    <version>1.21.11-R0.1-SNAPSHOT</version>
-    <scope>provided</scope>
-</dependency>
-```
-### Gradle
-```kotlin
-repositories {
-  maven {
-    url = uri("https://maven.leafmc.one/snapshots/")
-  }
-}
+## ⚖️ Lizenz, Paperclip & Minecraft EULA
 
-dependencies {
-    compileOnly("cn.dreeam.leaf:leaf-api:1.21.11-R0.1-SNAPSHOT")
-}
+- **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
+- **Keine Mojang-Binaries enthalten:** Sowohl dieses Repository als auch die unter [Releases](https://github.com/NichtGeox/Leaf-Fork/releases) bereitgestellte `server.jar` nutzen den Open-Source-Bootstrapper **QuantumLeaper / Paperclip** (`cn.dreeam.leaper.*`). Die JAR enthält **keine** proprietären `net.minecraft`-Klassen; beim ersten Start lädt der Nutzer den offiziellen Mojang-Server direkt herunter (erfordert Akzeptanz der [Minecraft EULA](https://www.minecraft.net/en-us/eula) in `eula.txt`).
+- **Lizenzen:**
+  - Kompilierte/verteilte Binaries (`server.jar`): **`GPL-3.0-only`** ([`licenses/GPL-3.0.txt`](licenses/GPL-3.0.txt)). Der vollständige Corresponding Source gemäß GPL-3.0 §6 ist in diesem Repository öffentlich verfügbar.
+  - Fork-Patches & Build-Skripte: **`MIT`** ([`licenses/MIT.txt`](licenses/MIT.txt)), sofern nicht abweichend im Patch-Header angegeben.
+  - Details & Drittanbieter-Hinweise: [`LICENSE.md`](LICENSE.md) und [`NOTICE.md`](NOTICE.md).
 
-java {
-  toolchain.languageVersion.set(JavaLanguageVersion.of(21))
-}
-```
-</details>
+---
 
-## ⚖️ License
-Leaf is licensed under various open source licenses from its upstream projects. See [LICENSE.md](LICENSE.md) for full details.
+## 🙏 Credits & Upstream-Projekte
 
-## 📜 Credits
-Thanks to these projects below. Leaf includes some patches taken from them.<br>
-If these excellent projects hadn't existed, Leaf wouldn't have become great.
-
-- [Gale](https://github.com/Dreeam-qwq/Gale) ([Original Repo](https://github.com/GaleMC/Gale))
-- [Pufferfish](https://github.com/pufferfish-gg/Pufferfish)
-- [Purpur](https://github.com/PurpurMC/Purpur)
-- <details>
-    <summary>🍴 Expand to see forks that Leaf takes patches from.</summary>
-    <p>
-      • <a href="https://github.com/KeYiMC/KeYi">KeYi</a> (R.I.P.)
-        <a href="https://github.com/MikuMC/KeYiBackup">(Backup)</a><br>
-      • <a href="https://github.com/etil2jz/Mirai">Mirai</a><br>
-      • <a href="https://github.com/Bloom-host/Petal">Petal</a><br>
-      • <a href="https://github.com/fxmorin/carpet-fixes">Carpet Fixes</a><br>
-      • <a href="https://github.com/Akarin-project/Akarin">Akarin</a><br>
-      • <a href="https://github.com/Cryptite/Slice">Slice</a><br>
-      • <a href="https://github.com/ProjectEdenGG/Parchment">Parchment</a><br>
-      • <a href="https://github.com/LeavesMC/Leaves">Leaves</a><br>
-      • <a href="https://github.com/KaiijuMC/Kaiiju">Kaiiju</a><br>
-      • <a href="https://github.com/PlazmaMC/PlazmaBukkit">Plazma</a><br>
-      • <a href="https://github.com/SparklyPower/SparklyPaper">SparklyPaper</a><br>
-      • <a href="https://github.com/HaHaWTH/Polpot">Polpot</a><br>
-      • <a href="https://github.com/plasmoapp/matter">Matter</a><br>
-      • <a href="https://github.com/LuminolMC/Luminol">Luminol</a><br>
-      • <a href="https://github.com/Gensokyo-Reimagined/Nitori">Nitori</a><br>
-      • <a href="https://github.com/Tuinity/Moonrise">Moonrise</a> (during 1.21.1)<br> 
-      • <a href="https://github.com/Samsuik/Sakura">Sakura</a><br> 
-    </p>
-</details>
-
-## 🔥 Special Thanks
-
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <a href="https://cloud.swordsman.com.cn/?i8ab42c">
-        <img src="public/image/JiankeServer.jpg" alt="Jianke Cloud Host" width="250">
-      </a>
-      <br>
-      <b>cloud of swordsman | 剑客云</b>
-      <p>If you want to find a cheaper, high performance, stable, lower latency host, then cloud of swordsman is a good choice! Registers and purchases in <a href="https://cloud.swordsman.com.cn/?i8ab42c">here</a>.</p>
-      <p>如果你想找一个低价高性能、低延迟的云服务商，剑客云是个不错的选择！你可以在 <a href="https://cloud.swordsman.com.cn/?i8ab42c">这里</a> 注册。</p>
-    </td>
-    <td width="50%" align="center">
-      <a href="https://www.rainyun.com/NzE2NTc1_">
-        <img src="public/image/RainYun.jpg" alt="雨云" width="250">
-      </a>
-      <br>
-      <b>RainYun | 雨云</b>
-      <p>Global multi-line routing with cloud storage. Refund available within 7 days. Reliable uptime and expert support. RainYun — stable, cost-effective, and ready for fast cloud deployment. Visit <a href="https://www.rainyun.com/NzE2NTc1_">RainYun</a>.</p>
-      <p>国际多线路选择，配套云存储 — 购买服务后七天内不满意可以申请退订，强大的技术支持团队和高在线率客服。雨云云服务器，用稳定和性价比，助力您快速上云。点击前往 <a href="https://www.rainyun.com/NzE2NTc1_">雨云</a>。</p>
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center">
-      <a href="https://www.yourkit.com/">
-        <img src="https://www.yourkit.com/images/yklogo.png" alt="YourKit" width="300">
-      </a>
-      <p>YourKit supports open source projects with innovative and intelligent tools for monitoring and profiling Java and .NET applications. YourKit is the creator of <a href="https://www.yourkit.com/java/profiler/">YourKit Java Profiler</a>, <a href="https://www.yourkit.com/dotnet-profiler/">YourKit .NET Profiler</a>, and <a href="https://www.yourkit.com/youmonitor/">YourKit YouMonitor</a>.</p>
-    </td>
-  </tr>
-</table>
+Dieses Projekt basiert auf der Arbeit großartiger Open-Source-Projekte:
+- **[Winds-Studio/Leaf](https://github.com/Winds-Studio/Leaf)** (Upstream Leaf 1.21.11 Fork, Paperweight & QuantumLeaper)
+- **[PaperMC/Paper](https://github.com/PaperMC/Paper)** & **[PaperMC/paperweight](https://github.com/PaperMC/paperweight)**
+- **[PurpurMC/Purpur](https://github.com/PurpurMC/Purpur)** (`/tpsbar` / `BossBarTask`-Grundlage)
+- **[Alternate Current](https://github.com/SpaceWalkerRS/alternate-current)**, **[Gale](https://github.com/Dreeam-qwq/Gale)**, **[Pufferfish](https://github.com/pufferfish-gg/Pufferfish)**, **[SparklyPaper](https://github.com/SparklyPower/SparklyPaper)**, **[Canvas](https://github.com/CraftCanvasMC/Canvas)**, **[Moonrise](https://github.com/Tuinity/Moonrise)** & **[Lithium](https://github.com/CaffeineMC/lithium)** (via Upstream Leaf)
