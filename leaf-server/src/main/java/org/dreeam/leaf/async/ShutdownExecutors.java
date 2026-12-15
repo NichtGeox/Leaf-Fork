@@ -6,6 +6,7 @@ import org.apache.logging.log4j.Logger;
 import org.dreeam.leaf.async.item.AsyncItemExecutor;
 import org.dreeam.leaf.async.path.AsyncPathProcessor;
 import org.dreeam.leaf.async.tracker.AsyncTracker;
+import org.dreeam.leaf.config.modules.async.AsyncExperienceConfig;
 import org.dreeam.leaf.config.modules.async.AsyncItemConfig;
 import org.dreeam.leaf.config.modules.async.AsyncRedstoneConfig;
 
@@ -59,6 +60,11 @@ public class ShutdownExecutors {
         if (AsyncItemConfig.getExecutor() != null) {
             LOGGER.info("Waiting for async item executor to shutdown...");
             AsyncItemConfig.shutdownExecutor();
+        }
+
+        if (AsyncExperienceConfig.getExecutor() != null) {
+            LOGGER.info("Waiting for async xp executor to shutdown...");
+            AsyncExperienceConfig.shutdownExecutor();
         }
     }
 }

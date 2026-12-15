@@ -102,7 +102,11 @@ public final class RedstoneCommand extends PermissionedLeafSubcommand {
             NamedTextColor.GREEN
         ));
         sender.sendMessage(Component.text(
-            "Pool-Share: " + SlotRotatingPool.formatWorkerDistribution(executor.workerBusySnapshot()),
+            String.format(
+                "Pool-Share: %s | Hotspot: %s",
+                SlotRotatingPool.formatWorkerDistribution(executor.workerBusySnapshot()),
+                stats.lastHotspotSummary()
+            ),
             NamedTextColor.AQUA
         ));
         sender.sendMessage(Component.text(

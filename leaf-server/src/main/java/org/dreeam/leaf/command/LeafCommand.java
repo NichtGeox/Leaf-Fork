@@ -5,11 +5,13 @@ import it.unimi.dsi.fastutil.Pair;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.minecraft.util.Util;
+import org.dreeam.leaf.command.subcommands.ChunksCommand;
 import org.dreeam.leaf.command.subcommands.ItemsCommand;
 import org.dreeam.leaf.command.subcommands.MSPTCommand;
 import org.dreeam.leaf.command.subcommands.RedstoneCommand;
 import org.dreeam.leaf.command.subcommands.ReloadCommand;
 import org.dreeam.leaf.command.subcommands.VersionCommand;
+import org.dreeam.leaf.command.subcommands.XpCommand;
 import org.jspecify.annotations.Nullable;
 import org.bukkit.Bukkit;
 import org.bukkit.Location;
@@ -42,6 +44,8 @@ public final class LeafCommand extends Command {
     private static final LeafSubcommand MSPT_SUBCOMMAND = new MSPTCommand();
     private static final LeafSubcommand REDSTONE_SUBCOMMAND = new RedstoneCommand();
     private static final LeafSubcommand ITEMS_SUBCOMMAND = new ItemsCommand();
+    private static final LeafSubcommand XP_SUBCOMMAND = new XpCommand();
+    private static final LeafSubcommand CHUNKS_SUBCOMMAND = new ChunksCommand();
     private static final Map<String, LeafSubcommand> SUBCOMMANDS = Util.make(() -> {
         final Map<Set<String>, LeafSubcommand> commands = new HashMap<>();
 
@@ -50,6 +54,8 @@ public final class LeafCommand extends Command {
         commands.put(Set.of(MSPTCommand.LITERAL_ARGUMENT), MSPT_SUBCOMMAND);
         commands.put(Set.of(RedstoneCommand.LITERAL_ARGUMENT), REDSTONE_SUBCOMMAND);
         commands.put(Set.of(ItemsCommand.LITERAL_ARGUMENT), ITEMS_SUBCOMMAND);
+        commands.put(Set.of(XpCommand.LITERAL_ARGUMENT), XP_SUBCOMMAND);
+        commands.put(Set.of(ChunksCommand.LITERAL_ARGUMENT), CHUNKS_SUBCOMMAND);
 
         return commands.entrySet().stream()
             .flatMap(entry -> entry.getKey().stream().map(s -> Map.entry(s, entry.getValue())))
@@ -62,6 +68,8 @@ public final class LeafCommand extends Command {
         aliases.put(VersionCommand.LITERAL_ARGUMENT, Set.of("ver"));
         aliases.put(RedstoneCommand.LITERAL_ARGUMENT, Set.of("restone"));
         aliases.put(ItemsCommand.LITERAL_ARGUMENT, Set.of("item"));
+        aliases.put(XpCommand.LITERAL_ARGUMENT, Set.of("xporbs"));
+        aliases.put(ChunksCommand.LITERAL_ARGUMENT, Set.of("chunk"));
 
         return aliases.entrySet().stream()
             .flatMap(entry -> entry.getValue().stream().map(s -> Map.entry(s, entry.getKey())))

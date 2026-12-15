@@ -1,6 +1,13 @@
 package org.dreeam.leaf.async.redstone;
 
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.ticks.ScheduledTick;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.dreeam.leaf.async.SlotRotatingPool;
@@ -8,6 +15,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -25,6 +33,11 @@ public final class AsyncRedstoneExecutor {
         void run(RedstoneIsland island, RedstoneThreadContext ctx);
     }
 
+    public record WorldSnapshot(int islands, int updates, int hotspotUpdates, String hotspotText) {
+    }
+
+    public static final WorldSnapshot EMPTY_WORLD_SNAPSHOT = new WorldSnapshot(0, 0, 0, "Keine");
+
     public static final class Stats {
         private static final int WINDOW_SIZE = 20;
         private static final double TICK_BUDGET_NANOS = 50_000_000.0D;
@@ -41,6 +54,8 @@ public final class AsyncRedstoneExecutor {
         private volatile int lastTickThreadsUsed;
         private volatile long lastTickParallelNanos;
         private volatile long lastTickMergeNanos;
+        private volatile String lastHotspotSummary = "Keine";
+        private final ConcurrentHashMap<String, WorldSnapshot> worldSnapshots = new ConcurrentHashMap<>();
 
         private final long[] workerBusyWindow = new long[WINDOW_SIZE];
         private final long[] wallWindow = new long[WINDOW_SIZE];
@@ -50,6 +65,11 @@ public final class AsyncRedstoneExecutor {
         private long sumWorkerBusyNanos = 0L;
         private long sumWallNanos = 0L;
         private long sumIslands = 0L;
+
+        private int currentAggregateTick = Integer.MIN_VALUE;
+        private long pendingWorkerBusyNanos = 0L;
+        private long pendingWallNanos = 0L;
+        private int pendingIslands = 0;
 
         public Stats(int parallelism) {
             this(parallelism, parallelism);
@@ -61,6 +81,26 @@ public final class AsyncRedstoneExecutor {
         }
 
         public synchronized void recordTickSample(long workerBusyNanos, long wallNanos, int islands) {
+            pushSample(workerBusyNanos, wallNanos, islands);
+        }
+
+        public synchronized void recordTickSample(int serverTick, long workerBusyNanos, long wallNanos, int islands) {
+            if (this.currentAggregateTick != serverTick) {
+                if (this.currentAggregateTick != Integer.MIN_VALUE) {
+                    pushSample(this.pendingWorkerBusyNanos, this.pendingWallNanos, this.pendingIslands);
+                }
+                this.currentAggregateTick = serverTick;
+                this.pendingWorkerBusyNanos = workerBusyNanos;
+                this.pendingWallNanos = wallNanos;
+                this.pendingIslands = islands;
+            } else {
+                this.pendingWorkerBusyNanos += workerBusyNanos;
+                this.pendingWallNanos = Math.max(this.pendingWallNanos, wallNanos);
+                this.pendingIslands += islands;
+            }
+        }
+
+        private void pushSample(long workerBusyNanos, long wallNanos, int islands) {
             if (this.windowCount == WINDOW_SIZE) {
                 this.sumWorkerBusyNanos -= this.workerBusyWindow[this.windowIndex];
                 this.sumWallNanos -= this.wallWindow[this.windowIndex];
@@ -100,6 +140,23 @@ public final class AsyncRedstoneExecutor {
         public int poolThreads() { return this.parallelism; }
         public int budgetThreads() { return this.budgetThreads; }
 
+        public synchronized void recordWorldSnapshot(String worldName, WorldSnapshot snapshot) {
+            if (worldName == null || worldName.isEmpty() || snapshot == null) {
+                return;
+            }
+            this.worldSnapshots.put(worldName, snapshot);
+            int bestCount = 0;
+            String bestHotspot = "Keine";
+            for (WorldSnapshot s : this.worldSnapshots.values()) {
+                if (s.hotspotUpdates() > bestCount) {
+                    bestCount = s.hotspotUpdates();
+                    bestHotspot = s.hotspotText();
+                }
+            }
+            this.lastHotspotSummary = bestHotspot;
+        }
+
+        public String lastHotspotSummary() { return this.lastHotspotSummary; }
         public long totalTicks() { return this.totalTicks.get(); }
         public long totalParallelTicks() { return this.totalParallelTicks.get(); }
         public long totalIslandsExecuted() { return this.totalIslandsExecuted.get(); }
@@ -116,7 +173,88 @@ public final class AsyncRedstoneExecutor {
 
     public static void recordSequentialFallbackSample(long nanos) {
         SEQUENTIAL_FALLBACK_STATS.totalTicks.incrementAndGet();
-        SEQUENTIAL_FALLBACK_STATS.recordTickSample(nanos, nanos, 0);
+        SEQUENTIAL_FALLBACK_STATS.recordTickSample(MinecraftServer.currentTick, nanos, nanos, 0);
+    }
+
+    public static WorldSnapshot computeChunkHotspot(
+        String worldName,
+        int islandCount,
+        Long2ObjectOpenHashMap<List<ScheduledTick<Block>>> ticksByChunk
+    ) {
+        if (ticksByChunk == null || ticksByChunk.isEmpty()) {
+            return EMPTY_WORLD_SNAPSHOT;
+        }
+        int totalUpdates = 0;
+        int bestCount = 0;
+        BlockPos bestPos = null;
+        var it = ticksByChunk.long2ObjectEntrySet().fastIterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            List<ScheduledTick<Block>> list = entry.getValue();
+            int size = list.size();
+            totalUpdates += size;
+            if (size > bestCount && !list.isEmpty()) {
+                bestCount = size;
+                bestPos = list.get(0).pos();
+            }
+        }
+        return formatHotspotSnapshot(worldName, islandCount, totalUpdates, bestCount, bestPos);
+    }
+
+    public static WorldSnapshot computeHotspotFromTicks(
+        String worldName,
+        int islandCount,
+        List<ScheduledTick<Block>> primaryTicks,
+        @Nullable List<ScheduledTick<Block>> fallbackTicks
+    ) {
+        List<ScheduledTick<Block>> source = !primaryTicks.isEmpty()
+            ? primaryTicks
+            : (fallbackTicks != null ? fallbackTicks : List.of());
+        if (source.isEmpty()) {
+            return EMPTY_WORLD_SNAPSHOT;
+        }
+        Long2IntOpenHashMap counts = new Long2IntOpenHashMap(Math.min(16, source.size()));
+        Long2ObjectOpenHashMap<BlockPos> reps = new Long2ObjectOpenHashMap<>(Math.min(16, source.size()));
+        int totalRedstoneUpdates = 0;
+        for (int i = 0, len = source.size(); i < len; i++) {
+            ScheduledTick<Block> tick = source.get(i);
+            if (!RedstoneBlockClassifier.isRedstoneHotspotBlock(tick.type())) {
+                continue;
+            }
+            totalRedstoneUpdates++;
+            long chunkKey = ChunkPos.asLong(tick.pos());
+            counts.addTo(chunkKey, 1);
+            reps.putIfAbsent(chunkKey, tick.pos());
+        }
+        if (totalRedstoneUpdates == 0) {
+            return EMPTY_WORLD_SNAPSHOT;
+        }
+        int bestCount = 0;
+        BlockPos bestPos = null;
+        var it = counts.long2IntEntrySet().fastIterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            int c = entry.getIntValue();
+            if (c > bestCount) {
+                bestCount = c;
+                bestPos = reps.get(entry.getLongKey());
+            }
+        }
+        return formatHotspotSnapshot(worldName, islandCount, totalRedstoneUpdates, bestCount, bestPos);
+    }
+
+    private static WorldSnapshot formatHotspotSnapshot(
+        String worldName,
+        int islandCount,
+        int totalUpdates,
+        int bestCount,
+        @Nullable BlockPos rep
+    ) {
+        if (bestCount <= 0 || rep == null) {
+            return EMPTY_WORLD_SNAPSHOT;
+        }
+        String text = String.format("%s: %d,%d,%d (%d)", worldName, rep.getX(), rep.getY(), rep.getZ(), bestCount);
+        return new WorldSnapshot(islandCount, totalUpdates, bestCount, text);
     }
 
     public static Stats getSequentialFallbackStats() {
@@ -185,7 +323,7 @@ public final class AsyncRedstoneExecutor {
     public void recordSequentialTick(int updateCount, long durationNanos) {
         this.stats.totalTicks.incrementAndGet();
         this.stats.totalUpdatesProcessed.addAndGet(updateCount);
-        this.stats.recordTickSample(durationNanos, durationNanos, updateCount > 0 ? 1 : 0);
+        this.stats.recordTickSample(MinecraftServer.currentTick, durationNanos, durationNanos, updateCount > 0 ? 1 : 0);
     }
 
     public void recordBoundaryDefer() {
@@ -238,6 +376,7 @@ public final class AsyncRedstoneExecutor {
         RedstoneThreadContext[] contexts = new RedstoneThreadContext[islandCount];
         Throwable[] failures = new Throwable[islandCount];
         Thread[] workerThreads = new Thread[islandCount];
+        long[] islandExecNanos = new long[islandCount];
         AtomicLong workerBusyNanos = new AtomicLong();
 
         try {
@@ -259,7 +398,9 @@ public final class AsyncRedstoneExecutor {
                     failures[idx] = t;
                 } finally {
                     RedstoneThreadContext.exit(prev);
-                    workerBusyNanos.addAndGet(System.nanoTime() - taskStart);
+                    long dur = System.nanoTime() - taskStart;
+                    islandExecNanos[idx] = dur;
+                    workerBusyNanos.addAndGet(dur);
                 }
             });
 
@@ -270,6 +411,7 @@ public final class AsyncRedstoneExecutor {
             handle.await();
             long parallelEnd = System.nanoTime();
 
+            final boolean trackChunkLoad = level != null && org.dreeam.leaf.async.ChunkLoadProfiler.isTrackingEnabled();
             long mergeStart = System.nanoTime();
             for (int i = 0; i < islandCount; i++) {
                 Throwable err = failures[i];
@@ -283,7 +425,12 @@ public final class AsyncRedstoneExecutor {
                     continue;
                 }
                 if (contexts[i] != null) {
+                    long flushStart = trackChunkLoad ? System.nanoTime() : 0L;
                     contexts[i].flushMainThread(level);
+                    if (trackChunkLoad) {
+                        long totalIslandNanos = islandExecNanos[i] + (System.nanoTime() - flushStart);
+                        org.dreeam.leaf.async.ChunkLoadProfiler.recordBlockFluidNanos(islands.get(i).minChunkKey(), totalIslandNanos);
+                    }
                 }
             }
             long mergeEnd = System.nanoTime();
@@ -292,7 +439,7 @@ public final class AsyncRedstoneExecutor {
             this.stats.lastTickThreadsUsed = countUniqueThreads(workerThreads);
             this.stats.lastTickParallelNanos = parallelEnd - parallelStart;
             this.stats.lastTickMergeNanos = mergeEnd - mergeStart;
-            this.stats.recordTickSample(workerBusyNanos.get() + (mergeEnd - mergeStart), (parallelEnd - parallelStart) + (mergeEnd - mergeStart), islandCount);
+            this.stats.recordTickSample(MinecraftServer.currentTick, workerBusyNanos.get() + (mergeEnd - mergeStart), (parallelEnd - parallelStart) + (mergeEnd - mergeStart), islandCount);
         } finally {
             returnContexts(contexts);
         }

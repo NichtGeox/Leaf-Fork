@@ -288,5 +288,67 @@ public class AsyncRedstoneExecutorTest {
         assertTrue(RedstoneBlockClassifier.isParallelSafeRedstoneBlock(net.minecraft.world.level.block.Blocks.REPEATER));
         assertFalse(RedstoneBlockClassifier.isParallelSafeRedstoneBlock(net.minecraft.world.level.block.Blocks.COMPARATOR));
         assertFalse(RedstoneBlockClassifier.isNeighborUpdateSafe(net.minecraft.world.level.block.Blocks.COMPARATOR));
+        assertTrue(RedstoneBlockClassifier.isRedstoneHotspotBlock(net.minecraft.world.level.block.Blocks.COMPARATOR));
+        assertFalse(RedstoneBlockClassifier.isRedstoneHotspotBlock(net.minecraft.world.level.block.Blocks.WATER));
+    }
+
+    @Test
+    void selectsHottestRedstoneWorldHotspotAndResetsWhenCleared() {
+        AsyncRedstoneExecutor executor = new AsyncRedstoneExecutor(2);
+        try {
+            assertEquals("Keine", executor.getStats().lastHotspotSummary());
+
+            List<net.minecraft.world.ticks.ScheduledTick<net.minecraft.world.level.block.Block>> overworldTicks = List.of(
+                new net.minecraft.world.ticks.ScheduledTick<>(net.minecraft.world.level.block.Blocks.WATER, new net.minecraft.core.BlockPos(10, 64, 10), 1L, 0L),
+                new net.minecraft.world.ticks.ScheduledTick<>(net.minecraft.world.level.block.Blocks.REPEATER, new net.minecraft.core.BlockPos(100, 70, 200), 1L, 1L),
+                new net.minecraft.world.ticks.ScheduledTick<>(net.minecraft.world.level.block.Blocks.REDSTONE_WIRE, new net.minecraft.core.BlockPos(102, 70, 201), 1L, 2L)
+            );
+            AsyncRedstoneExecutor.WorldSnapshot overworldSnap = AsyncRedstoneExecutor.computeHotspotFromTicks("world", 1, overworldTicks, null);
+            assertEquals(2, overworldSnap.hotspotUpdates());
+            assertEquals("world: 100,70,200 (2)", overworldSnap.hotspotText());
+            executor.getStats().recordWorldSnapshot("world", overworldSnap);
+            assertEquals("world: 100,70,200 (2)", executor.getStats().lastHotspotSummary());
+
+            List<net.minecraft.world.ticks.ScheduledTick<net.minecraft.world.level.block.Block>> netherTicks = List.of(
+                new net.minecraft.world.ticks.ScheduledTick<>(net.minecraft.world.level.block.Blocks.COMPARATOR, new net.minecraft.core.BlockPos(-50, 80, -30), 1L, 0L),
+                new net.minecraft.world.ticks.ScheduledTick<>(net.minecraft.world.level.block.Blocks.OBSERVER, new net.minecraft.core.BlockPos(-51, 80, -30), 1L, 1L),
+                new net.minecraft.world.ticks.ScheduledTick<>(net.minecraft.world.level.block.Blocks.REDSTONE_TORCH, new net.minecraft.core.BlockPos(-52, 80, -30), 1L, 2L)
+            );
+            executor.getStats().recordWorldSnapshot("world_nether", AsyncRedstoneExecutor.computeHotspotFromTicks("world_nether", 1, netherTicks, null));
+            assertEquals("world_nether: -50,80,-30 (3)", executor.getStats().lastHotspotSummary());
+
+            executor.getStats().recordWorldSnapshot("world_nether", AsyncRedstoneExecutor.EMPTY_WORLD_SNAPSHOT);
+            assertEquals("world: 100,70,200 (2)", executor.getStats().lastHotspotSummary());
+
+            executor.getStats().recordWorldSnapshot("world", AsyncRedstoneExecutor.EMPTY_WORLD_SNAPSHOT);
+            assertEquals("Keine", executor.getStats().lastHotspotSummary());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void aggregatesMultiWorldSamplesPerServerTickWithoutDilution() {
+        AsyncRedstoneExecutor executor = new AsyncRedstoneExecutor(4);
+        try {
+            // Tick 1: world does 50ms of redstone (100%), while 9 other empty worlds report 0ms
+            executor.getStats().recordTickSample(1, 50_000_000L, 50_000_000L, 4);
+            for (int w = 0; w < 9; w++) {
+                executor.getStats().recordTickSample(1, 0L, 0L, 0);
+            }
+            // Tick 2: same 10 worlds report (flushes Tick 1 into window)
+            executor.getStats().recordTickSample(2, 50_000_000L, 50_000_000L, 4);
+            for (int w = 0; w < 9; w++) {
+                executor.getStats().recordTickSample(2, 0L, 0L, 0);
+            }
+            // Flush Tick 2 via start of Tick 3
+            executor.getStats().recordTickSample(3, 0L, 0L, 0);
+
+            assertEquals(100.0D, executor.getStats().usagePercent(), 0.01D, "Empty worlds in the same server tick must not dilute redstone %");
+            assertEquals(50.0D, executor.getStats().averageWallMspt(), 0.01D);
+            assertEquals(4.0D, executor.getStats().averageIslands(), 0.01D);
+        } finally {
+            executor.shutdownNow();
+        }
     }
 }

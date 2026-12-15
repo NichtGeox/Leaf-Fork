@@ -22,12 +22,17 @@
   Berechnet Item-Bewegung, Gravitation, Boden-/Wandkollisionen, Bubble-Column-/Soul-Sand-Auftrieb und $O(N)$-Spatial-Grid-Merging parallel auf dem Worker-Pool, mit Zero-Copy-Snapshot-Commit auf dem Main-Thread.
 - **Slot-Rotating CPU-Balancing (`balance <pool> <budget>`):**
   Erlaubt getrennte Pool- und Budget-Größen (z. B. `4` Worker-Threads mit `2` aktiven Budget-Slots = `~50%` Auslastung je Worker via Fair Least-Busy/Round-Robin-Rotation, ohne künstliche Pausen).
-- **Live-Telemetrie-Bars (`/redstonebar` & `/itembar`):**
-  Bossbars im Purpur-`/tpsbar`-Stil mit aktueller Worker-Auslastung (`0–400%+` bzw. Budget wie `200%` & `4T@50%`), CPU-Last, Tick-Zeit sowie gedroppten Items und Hotspot-Welt/Koordinaten.
-- **Live-Konfiguration In-Game (`/leaf redstone` & `/leaf items`):**
-  Aktivieren/Deaktivieren, Thread-Skalierung, Budget-Balancing und `Pool-Share`-Auslastung im laufenden Betrieb ohne Server-Neustart.
+- **Live-Telemetrie-Bars (`/cpubar`, `/chunkbar`, `/redstonebar`, `/itembar`):**
+  Bossbars im Purpur-`/tpsbar`-Stil:
+  - `/cpubar`: Zeigt Gesamt-Server-CPU (`100%` je aktivem Thread, z. B. **Max `1200%`** bei 12 Threads) aufgeschlüsselt nach **Main-Thread**, **Worker**, **MSPT** & **Threads**.
+  - `/chunkbar`: Zeigt den heißesten Lag-Chunk (`world: BlockX, BlockZ (C:cX,cZ)`), Tick-`Impact %`, `ms`, `% Gesamt-Anteil` und **Hauptursache** (`Entities`, `Hopper/BE`, `Blocks/RS`).
+  - `/redstonebar` & `/itembar`: Worker-Auslastung, `Pool-Share`, **Redstone-/Item-Hotspot (`Wo:`)**, MSPT & Threads (`4T` / `4T@50%`).
+- **Async `ExperienceOrb` (`/leaf xp`) & SMP-Optimierungen:**
+  Parallele XP-Orb-Physik + $O(N)$-Spatial-Grid-Merging über `SlotRotatingPool`, **Trichterloren-Cooldown (`optimize-hopper-minecarts`)** für volle/leere Minecarts und **Mass-Farm-Collision-Bremse (`optimize-mass-collisions`)**.
+- **Live-Konfiguration In-Game (`/leaf redstone`, `/leaf items`, `/leaf xp`, `/leaf chunks`):**
+  Aktivieren/Deaktivieren, Thread-Skalierung, Budget-Balancing, `Pool-Share` und Top-5-Lag-Chunks im laufenden Betrieb ohne Server-Neustart.
 - **Automatisierte Tests:**
-  `AsyncRedstoneTestSuite` (16 Tests, inkl. `SlotRotatingPoolTest`) und `AsyncItemTestSuite` (5 Tests) = **21/21 Unit-Tests bestanden**.
+  `AsyncRedstoneTestSuite` (18 Tests, inkl. `SlotRotatingPoolTest`), `AsyncItemTestSuite` (6 Tests), `SmpOptimizationsTestSuite` (4 Tests) und `CpuBarTestSuite` (2 Tests) = **30/30 Unit-Tests bestanden**.
 
 ---
 
@@ -35,16 +40,17 @@
 
 | Command | Beschreibung |
 | :--- | :--- |
-| `/redstonebar` | Toggle der Live-Bossbar für Async-Redstone-Last, CPU & Thread-Auslastung |
-| `/itembar` | Toggle der Live-Bossbar für Async-Items, Item-Anzahl, CPU & Hotspot-Koordinaten |
+| `/cpubar` | Selbsterklärende Live-Bossbar für Gesamt-CPU (bis `1200%` bei 12T), Main-Thread, Worker & MSPT |
+| `/chunkbar` | Live-Bossbar für den schwersten Lag-Chunk inkl. Block-/Chunk-Koordinaten, Impact `%` & Ursache |
+| `/redstonebar` | Live-Bossbar für Async-Redstone-Last, Hot-Spot (`Wo:`), MSPT & Thread-Auslastung |
+| `/itembar` | Live-Bossbar für Async-Items, Item-Anzahl, CPU & Hotspot-Koordinaten |
+| `/leaf chunks [world]` | Listet die Top-5-Lag-Chunks mit Koordinaten, `ms`, `% Tick`, `% Ges.` & Breakdown auf |
 | `/leaf redstone async <true\|false>` | Async Redstone im laufenden Betrieb an-/ausschalten |
 | `/leaf redstone threads <count>` | Worker-Thread-Anzahl für Async Redstone live ändern |
 | `/leaf redstone budget <0\|1-pool>` | Aktive Concurrent-Budget-Slots auf dem Redstone-Pool begrenzen |
 | `/leaf redstone balance <pool> <budget>` | Pool- & Budget-Größe gemeinsam setzen (z. B. `balance 4 2` → `4T@50%`) |
-| `/leaf items async <true\|false>` | Async Dropped Items im laufenden Betrieb an-/ausschalten |
-| `/leaf items threads <count>` | Worker-Thread-Anzahl für Async Items live ändern |
-| `/leaf items budget <0\|1-pool>` | Aktive Concurrent-Budget-Slots auf dem Item-Pool begrenzen |
-| `/leaf items balance <pool> <budget>` | Pool- & Budget-Größe gemeinsam setzen (z. B. `balance 4 2` → `4T@50%`) |
+| `/leaf items async\|threads\|budget\|balance` | Async Dropped Items im laufenden Betrieb steuern & balancieren |
+| `/leaf xp async\|threads\|budget\|balance` | Async ExperienceOrbs im laufenden Betrieb steuern & balancieren |
 
 ---
 
@@ -59,10 +65,10 @@ Voraussetzung: **JDK 21+** (Windows / Linux / macOS).
 # 2. Mojmap Paperclip server.jar bauen
 ./gradlew createMojmapPaperclipJar
 
-# 3. Fork-Tests ausführen (20 Unit-Tests)
+# 3. Fork-Tests ausführen (30 Unit-Tests)
 ./gradlew :leaf-server:test \
-  --tests org.dreeam.leaf.async.item.AsyncItemTestSuite \
-  --tests org.dreeam.leaf.async.redstone.AsyncRedstoneTestSuite
+  --tests "org.dreeam.leaf.async.*" \
+  --tests org.purpurmc.purpur.task.CpuBarTestSuite
 ```
 
 Das fertige Binary liegt anschließend unter `leaf-server/build/libs/leaf-paperclip-1.21.11-R0.1-SNAPSHOT-mojmap.jar`.

@@ -97,13 +97,13 @@ public final class AsyncItemEngine {
         double origDeltaZ;
     }
 
-    private static final class WorkerCollisionScratch {
+    public static final class WorkerCollisionScratch {
         final List<VoxelShape> voxels = new ArrayList<>(16);
         final List<AABB> aabbs = new ArrayList<>(16);
         final List<AABB> entityAABBs = new ArrayList<>(4);
-        final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
+        public final BlockPos.MutableBlockPos mutablePos = new BlockPos.MutableBlockPos();
 
-        void clear() {
+        public void clear() {
             this.voxels.clear();
             this.aabbs.clear();
             this.entityAABBs.clear();
@@ -229,6 +229,7 @@ public final class AsyncItemEngine {
         int fallbacks = 0;
         int mergesApplied = 0;
 
+        final boolean trackChunkLoad = org.dreeam.leaf.async.ChunkLoadProfiler.isTrackingEnabled();
         for (int i = 0; i < count; i++) {
             ItemEntity item = eligible.get(i);
             PendingItemResult res = results[i];
@@ -236,6 +237,7 @@ public final class AsyncItemEngine {
                 fallbacks++;
                 continue;
             }
+            long cStart = trackChunkLoad ? System.nanoTime() : 0L;
             item.leaf$lastAsyncTickGameTime = gameTime;
             item.leaf$applyAsyncPhysicsCommit(
                 res.didMove,
@@ -263,6 +265,10 @@ public final class AsyncItemEngine {
                 res.origDeltaY,
                 res.origDeltaZ
             );
+            if (trackChunkLoad) {
+                long ck = CoordinateUtils.getChunkKey(Mth.floor(item.getX()) >> 4, Mth.floor(item.getZ()) >> 4);
+                org.dreeam.leaf.async.ChunkLoadProfiler.recordEntityNanos(ck, System.nanoTime() - cStart);
+            }
         }
 
         if (mergePartners != null) {
@@ -287,7 +293,8 @@ public final class AsyncItemEngine {
                 }
 
                 int destIdx = targetIdx;
-                while (sinkRedirect[destIdx] >= 0 && sinkRedirect[destIdx] != destIdx) {
+                int redirectHops = 0;
+                while (sinkRedirect[destIdx] >= 0 && sinkRedirect[destIdx] != destIdx && ++redirectHops < count) {
                     destIdx = sinkRedirect[destIdx];
                 }
                 ItemEntity dest = eligible.get(destIdx);
@@ -597,12 +604,12 @@ public final class AsyncItemEngine {
         return factor;
     }
 
-    private record FluidScan(boolean inWater, boolean inLava, double waterHeight, double pushX, double pushY, double pushZ) {
+    public record FluidScan(boolean inWater, boolean inLava, double waterHeight, double pushX, double pushY, double pushZ) {
     }
 
-    private static FluidScan scanFluidsReadOnly(
+    public static FluidScan scanFluidsReadOnly(
         ServerLevel level,
-        ItemEntity item,
+        Entity item,
         AABB boundingBox,
         double curVx,
         double curVy,
@@ -879,7 +886,49 @@ public final class AsyncItemEngine {
         }
     }
 
-    private static long packGridCell(int gx, int gy, int gz) {
+    public static Vec3 collideWithBlocksReadOnly(
+        ServerLevel level,
+        Entity entity,
+        AABB currentBox,
+        Vec3 movement,
+        WorkerCollisionScratch scratch
+    ) {
+        if (movement.x == 0.0D && movement.y == 0.0D && movement.z == 0.0D) {
+            return Vec3.ZERO;
+        }
+        AABB expanded = (movement.x == 0.0D && movement.z == 0.0D)
+            ? (movement.y < 0.0D ? CollisionUtil.cutDownwards(currentBox, movement.y) : CollisionUtil.cutUpwards(currentBox, movement.y))
+            : currentBox.expandTowards(movement);
+        CollisionUtil.getEntityHardCollisions(level, entity, expanded, scratch.entityAABBs, 0, null);
+        CollisionUtil.getCollisionsForBlocksOrWorldBorder(
+            level, entity, expanded, scratch.voxels, scratch.aabbs,
+            CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
+        );
+        if (!scratch.entityAABBs.isEmpty()) {
+            scratch.aabbs.addAll(scratch.entityAABBs);
+        }
+        Vec3 collided = CollisionUtil.performCollisions(movement, currentBox, scratch.voxels, scratch.aabbs);
+        scratch.clear();
+        return collided;
+    }
+
+    public static boolean hasBlockCollisionReadOnly(
+        ServerLevel level,
+        Entity entity,
+        AABB box,
+        WorkerCollisionScratch scratch
+    ) {
+        scratch.clear();
+        CollisionUtil.getCollisionsForBlocksOrWorldBorder(
+            level, entity, box, scratch.voxels, scratch.aabbs,
+            CollisionUtil.COLLISION_FLAG_CHECK_BORDER, null
+        );
+        boolean hasCollision = !scratch.voxels.isEmpty() || !scratch.aabbs.isEmpty();
+        scratch.clear();
+        return hasCollision;
+    }
+
+    public static long packGridCell(int gx, int gy, int gz) {
         return (((long) gx & 0x3FFFFFL) << 42) | (((long) gy & 0xFFFFFL) << 22) | ((long) gz & 0x3FFFFFL);
     }
 
@@ -921,7 +970,7 @@ public final class AsyncItemEngine {
         return new AsyncItemExecutor.WorldSnapshot(entityCount, totalStackItems, bestCount, hotspotText);
     }
 
-    private static int countUniqueThreads(Thread[] threadsUsed) {
+    public static int countUniqueThreads(Thread[] threadsUsed) {
         int count = 0;
         for (int i = 0; i < threadsUsed.length; i++) {
             Thread t = threadsUsed[i];

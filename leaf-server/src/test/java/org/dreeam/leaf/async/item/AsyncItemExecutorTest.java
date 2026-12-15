@@ -150,4 +150,27 @@ public class AsyncItemExecutorTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+    void mergesHighVolumeSameSpotDropsAcrossSpigotFlagWithoutBreakingAnchor() {
+        AsyncItemExecutor executor = new AsyncItemExecutor(2);
+        boolean prevSpigotMerge = org.dreeam.leaf.config.modules.gameplay.UseSpigotItemMergingMech.enabled;
+        try {
+            org.dreeam.leaf.config.modules.gameplay.UseSpigotItemMergingMech.enabled = true;
+            List<AsyncItemEngine.MergeCandidateInput> inputs = new java.util.ArrayList<>();
+            for (int i = 0; i < 80; i++) {
+                inputs.add(new AsyncItemEngine.MergeCandidateInput(
+                    i, 10.0 + (i % 3) * 0.05, 64.0, 10.0, new ItemStack(Items.BONE, 1), null, true, (i % 2) == 0
+                ));
+            }
+            int[] partners = AsyncItemEngine.solveSpatialMerges(executor, inputs, 3.5D, false, null);
+            assertEquals(-1, partners[0], "Anchor stack #0 must stay the surviving target");
+            for (int i = 1; i < 80; i++) {
+                assertEquals(0, partners[i], "All compatible neighbors point deterministically to anchor #0");
+            }
+        } finally {
+            org.dreeam.leaf.config.modules.gameplay.UseSpigotItemMergingMech.enabled = prevSpigotMerge;
+            executor.shutdownNow();
+        }
+    }
 }
